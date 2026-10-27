@@ -167,7 +167,7 @@ Run the other commands in the running container (`docker exec lsync lsync vault 
 
 A foreground service keeps one or more vault folders on the phone in sync, whether or not Obsidian is open. Edits from other devices land in under a second, phone edits are pushed about 2 s after Obsidian saves them, and it comes back by itself after a reboot or an app update. It keeps only a small index and fetches content on demand: the first sync of 2,458 files took 62 s. The password and the end-to-end encryption passphrase are encrypted with a key in the Android Keystore.
 
-Requires Android 11 or later. Each release has a signed APK, `livesync-android-<version>.apk`; to build it yourself, see `scripts/build-apk.sh` in [AGENTS.md](AGENTS.md). Install it, then:
+Requires Android 11 or later on main. This branch (`android9-v0.5.0`) is a build for Android 9 and 10 (an Onyx Boox Note 2): there the setup screen asks for the storage permission instead of all-files access, and on a Boox for its own freeze and background settings. Build the APK with `scripts/build-apk.sh` (see [AGENTS.md](AGENTS.md)), install it, then:
 
 1. Grant all-files access, notifications and the battery exemption on the setup screen.
 2. Pick a **new** folder under `Documents/Obsidian/`.
