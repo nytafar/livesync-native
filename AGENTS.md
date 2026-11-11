@@ -110,7 +110,9 @@ scripts/interop.sh                 # every scenario; drops its throwaway databas
 KEEP=1 ONLY="S4 S6" scripts/interop.sh
 ```
 
-It creates `lsync-it-<run>` on the dev container, drives the official CLI (`~/code/ref/obsidian-livesync/src/apps/cli/dist/index.cjs`, run with `node` directly) and `lsync` through the M2 scenarios, and prints PASS/FAIL lines. It refuses any URL other than `127.0.0.1:8411`.
+`scripts/admin-interop.sh` does the same for `lsync admin`: as the dev container's admin (`LSYNC_ADMIN_*` from `dev.env`) it makes users and a vault named `lsync-adm-<run>-*`, syncs a file from lsync to the official CLI (set up from the vault's setup URI) and back, checks that the official CLI from its own defaults keeps the vault's path identity, that a second user can open the vault only while it is shared, and removes everything under the prefix at the end (`KEEP=1` keeps it). Run it after any change to `crates/lsync/src/admin`; `LSYNC_CLI_JS` points it at a 1.0.46 or later CLI for the path identity checks. `lsync admin doctor --fix` changes the server's configuration: on the dev container, put back what it changed afterwards.
+
+`interop.sh` creates `lsync-it-<run>` on the dev container, drives the official CLI (`~/code/ref/obsidian-livesync/src/apps/cli/dist/index.cjs`, run with `node` directly) and `lsync` through the M2 scenarios, and prints PASS/FAIL lines. It refuses any URL other than `127.0.0.1:8411`.
 
 ## Benchmark against the official clients
 

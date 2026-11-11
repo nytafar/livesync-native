@@ -12,6 +12,8 @@
 //                     lengths (in UTF-8 bytes) and chunk IDs
 //   import_settings.json  plugin data.json and CLI settings.json files as
 //                     upstream's SettingService saves them; see settings.mjs
+//   setup_uri.json    setup URIs as encodeSettingsToSetupURI makes them, with the
+//                     salts and IV used; see setup_uri.mjs
 //   merge.json        base/left/right (+ mtimes) -> ConflictManager's automatic merge
 //                     (`.md` line merge, `.json`/`.canvas` object merge), or null
 //   line_diff.json    diff_match_patch line-mode diffs, as mergeSensibly computes them
@@ -24,6 +26,7 @@ import { path2id_base, shouldBeIgnored, isPlainText } from "@vrtmrz/livesync-com
 import { HashManager } from "@vrtmrz/livesync-commonlib/hashing";
 import { generateIgnore } from "./ignore.mjs";
 import { generateSettings } from "./settings.mjs";
+import { generateSetupURIs } from "./setup_uri.mjs";
 
 // compress.js is not in the package's export map; import it by file URL.
 const here = dirname(fileURLToPath(import.meta.url));
@@ -365,6 +368,9 @@ async function upstreamMerge(path, base, left, right) {
     const r = await cm.tryAutoMergeSensibly(path, { _rev: "2-left" }, ["2-right"]);
     return r === false ? null : r.result;
 }
+
+// ---------- setup URIs ----------
+emit("setup_uri.json", await generateSetupURIs());
 
 const mergeCases = [];
 async function mergeCase(name, path, base, left, right, leftMtime = 2000, rightMtime = 3000) {

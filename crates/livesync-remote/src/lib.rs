@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use url::Url;
 
+pub mod admin;
 pub mod backoff;
 pub use backoff::Backoff;
 /// The HTTP client a [`Couch`] uses; one per server lets vaults share its connection pool.

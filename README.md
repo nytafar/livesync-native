@@ -90,6 +90,7 @@ A database that a plugin or CLI from 1.0.46 on set up new is refused for now (NF
 | `lsync account add\|ls\|passwd\|rm`, `lsync vault add\|ls\|edit\|enable\|disable\|rm` | Edit `lsync.toml`, keeping its comments. |
 | `lsync pause`, `resume`, `sync-now`, `reload`, `events` | Talk to the running service. |
 | `lsync connect`, `folders`, `daemon` | Check the database; list the server's folders; one vault in the foreground. |
+| `lsync admin doctor\|user\|vault …` | Run the CouchDB server: its settings, users, and vaults with owners and shares ([below](#administering-the-server)). |
 
 With more than one vault, name one: `lsync --vault notes sync`. `flush` and `wait` let an agent on a server write a note and flush it while a script on a laptop waits for exactly that revision. Every option, the environment variables and the exit codes are under [Reference](#reference).
 
@@ -145,6 +146,31 @@ docker exec lsync lsync status --all
 
 Run the other commands in the running container (`docker exec lsync lsync vault add …`) so the service reloads at once. Without `--user`, the folders must be writable by uid 10001. `pkg/` has the Dockerfile and how the image is built.
 
+## Administering the server
+
+`lsync admin` sets up and runs the CouchDB server behind Self-hosted LiveSync: its settings, its users, and vaults with an owner and the people they are shared with. It is for a person at a terminal and for agents and scripts alike.
+
+```sh
+export LSYNC_ADMIN_URL=https://couch.example.net LSYNC_ADMIN_USER=admin LSYNC_ADMIN_PASSWORD=...
+lsync admin doctor                          # the settings LiveSync needs, current and expected
+lsync admin doctor --fix                    # set the wrong ones, and list each change
+lsync admin user add alice                  # prints a generated password once (or --password-stdin)
+lsync admin vault create notes-alice --owner alice
+lsync admin vault share notes-alice --with bob
+lsync admin vault setup-uri notes-alice --for alice   # for the plugin, and the lsync lines
+lsync admin vault ls
+```
+
+- **Credentials come only from the environment:** `LSYNC_ADMIN_URL`, `LSYNC_ADMIN_USER` and `LSYNC_ADMIN_PASSWORD`, a server admin's, or a file given with `--env-file FILE` (`KEY=VALUE` lines; the environment wins). Never from `lsync.toml`, the secret stores or the command line, and never in output, errors or `--dry-run`. The service never holds them.
+- **The server is the only record.** What `ls` shows is read from the server each time (`_all_dbs`, `_users`, each database's `_security`), so databases and users made by hand before show up as they are.
+- **A vault is one database.** Its owner is in `_security`'s `admins.names`, everyone with access (the owner too) in `members.names`. A database with no members is open to every user of the server: `vault ls` says so (`OPEN TO EVERY USER`), and `vault create` never leaves one that way.
+- **`vault create` prepares the database for both sides:** it creates it, closes it to all but the owner, then writes the milestone (with the PREFERRED settings of a new vault, path identity 0), the sync parameters and the version document (generation 12). lsync syncs it, and the plugin and the official CLI, 1.0.46 on included, take it as an existing database and keep its path identity instead of setting it up anew with NFC path identity (which lsync refuses). A client set to NFC path identity by hand is refused by its own gate and changes nothing. A create that fails half-way says what it left; running it again finishes it.
+- **`vault setup-uri`** prints an `obsidian://setuplivesync` URI for the plugin (the official CLI takes it with `setup`) and the `lsync account add` and `lsync vault add` lines for lsync. It is encrypted with a passphrase, generated and printed once unless `--passphrase-stdin` gives one; the user's password goes in only with `--password-stdin` or `--password-env VAR` (and only when the server takes it), else it is typed into the device's Remote Configuration. It is refused for a user without access and for a database that is not a vault lsync syncs.
+- **For agents and scripts:** `--json` on every command; asking for what is already so succeeds as `unchanged` (a user or vault that exists with the same settings, a share already given); `--dry-run` on every command that writes prints the requests it would send and sends none; passwords are never arguments; `user rm` and `vault rm` ask on a terminal and otherwise need `--yes NAME`. Each kind of failure has its own exit code (under [Reference](#reference)).
+- **Removing.** `user rm` takes the name out of every vault's `_security` first, then removes the user; it is refused while the user owns a vault, or is the only member of one (which would open it). `vault unshare` is refused for the owner and for the last member. `vault rm` deletes the database.
+
+End-to-end encrypted and obfuscated vaults are not made here: lsync does not sync them yet.
+
 ## macOS
 
 - `lsync service install` writes the LaunchAgent `~/Library/LaunchAgents/no.nyta.lsync.plist` and loads it into your login session: started at login, restarted after an unsuccessful exit, logging to `~/Library/Logs/lsync/lsync.log` (`lsync service logs`). It is not a `Background` process, which would throttle its I/O and timers.
@@ -197,7 +223,7 @@ Working: pull-only and two-way sync, the service with its control socket and ins
 
 Not yet:
 - end-to-end encryption, path obfuscation and NFC path identity; such databases are refused;
-- setup URIs and QR codes (`lsync import` reads the settings files);
+- reading setup URIs and QR codes (`lsync import` reads the settings files; `lsync admin` makes setup URIs for the plugin);
 - merging conflicts: they are left for the desktop plugin;
 - Hidden File Sync and Customisation Sync (`.obsidian/`);
 - code signing and notarisation on macOS, and an app-store listing for Android.
@@ -576,6 +602,35 @@ lsync vault enable notes               # let the service run it
 </details>
 
 <details>
+<summary>Administering the server: <code>lsync admin</code></summary>
+
+```sh
+lsync admin doctor [--fix [--dry-run]]
+lsync admin user add NAME [--password-stdin] [--dry-run]
+lsync admin user ls
+lsync admin user passwd NAME [--password-stdin] [--dry-run]
+lsync admin user rm NAME [--yes NAME] [--dry-run]
+lsync admin vault create NAME --owner USER [--dry-run]
+lsync admin vault share NAME --with USER [--dry-run]
+lsync admin vault unshare NAME --from USER [--dry-run]
+lsync admin vault ls [--member USER]
+lsync admin vault rm NAME [--yes NAME] [--dry-run]
+lsync admin vault setup-uri NAME --for USER [--public-url URL] [--passphrase-stdin] [--password-stdin | --password-env VAR]
+```
+
+Every one takes `--json` and `--env-file FILE`. None takes the vault flags (`--url`, `--user`, `--password`, `--vault`, …), which are refused, so a sync account is never mistaken for the admin.
+
+- **Variables:** `LSYNC_ADMIN_URL` (the server, without credentials in it), `LSYNC_ADMIN_USER`, `LSYNC_ADMIN_PASSWORD`. Without all three every command stops and names them. `--env-file` warns when the file can be read by other users.
+- **`doctor`** checks: the server answers as CouchDB, the credentials are a server admin's (`GET /_session`), the CouchDB version (3 or later), the single-node setup (`_cluster_setup` done, `_users` and `_replicator` there), `chttpd/require_valid_user` and `chttpd_auth/require_valid_user`, `httpd/WWW-Authenticate`, `chttpd/max_http_request_size` (4294967296 or more) and `couchdb/max_document_size` (50000000 or more), CORS (`chttpd/enable_cors`, `httpd/enable_cors`, `cors/credentials`, and `app://obsidian.md`, `capacitor://localhost`, `http://localhost` among `cors/origins`), `couchdb/default_security` (`admin_only`, so a new database is closed until `vault create` sets its `_security`), and reports `couch_peruser/enable`, which it never changes. These are the values of upstream's `couchdb-init.sh`. `--fix` sets only the wrong ones (origins are added to the ones there; a missing system database is created, the rest of the cluster setup is left to the server) and lists each change.
+- **`user ls`** lists each user with the vaults they can open (as a member, an owner, through a role, or because the vault is open) and the ones they own. **`vault ls`** lists each database with its owner, members, documents, size on disk and whether it is a LiveSync database: `yes` (lsync's gate takes it), `refused` (with the reason in `--json`) or `no`.
+- **Passwords** are read from stdin (`--password-stdin`, the whole of it without the final newline), or generated (24 letters and digits) and printed once. `user add` of an existing user is `unchanged`, unless the password on stdin is not theirs (exit 7); `user passwd` with the password the user has is `unchanged`. `setup-uri` reads the passphrase first and the password second when both come from stdin.
+- **`--dry-run`** reads what it needs from the server, then prints the writes in order (`--json`: `requests`, each `method`, `path`, `body` with `password` as `***`) and sends none.
+- **A half-done command** says what it left. `vault create` writes `PUT /NAME`, `PUT /NAME/_security`, then the milestone, the sync parameters and the version document, so the vault is closed before anything is in it; run again, it finishes an empty vault it owns. `user rm` updates each vault's `_security` before it deletes the user, so a user made later with the same name finds no access left behind.
+- **Concurrency.** `_security` has no revision: two admins sharing the same vault at the same moment can overwrite each other's change. Check with `vault ls` afterwards.
+
+</details>
+
+<details>
 <summary>Full <code>lsync</code> usage, environment and exit codes</summary>
 
 ```sh
@@ -608,10 +663,11 @@ Exit codes:
 
 - 0: OK (`check-ignore`: some path is not synced).
 - 1: error, including a command line that does not parse (`check-ignore`: every path syncs). `--help` and `--version` exit 0.
-- 2: refused by a gate (`adopt`: also a take-over that must not go ahead).
-- 3: pull or sync finished, but something needs attention (dirty or pending files, local files that cannot sync, a safety stop). (`reload` exits 0 once the new config is applied, and names any vault that cannot run; it fails only when the service cannot read the config, which then changes nothing.)
+- 2: refused by a gate (`adopt`: also a take-over that must not go ahead; `admin`: refused for safety, such as removing a vault's owner, opening a vault to every user, or a destructive command without `--yes NAME` off a terminal; nothing was changed).
+- 3: pull or sync finished, but something needs attention (`admin doctor`: a setting is wrong, after `--fix` one it could not set) (dirty or pending files, local files that cannot sync, a safety stop). (`reload` exits 0 once the new config is applied, and names any vault that cannot run; it fails only when the service cannot read the config, which then changes nothing.)
 - 4: probe failed or was inconclusive.
 - 5: `allow-deletes`: the stop shown is not the one given; nothing was allowed. (`allow-deletes` exits 1 when no safety stop is shown.)
+- `admin`: 1 an error (an unexpected answer from the server, a missing `LSYNC_ADMIN_*`, a name CouchDB does not take; a half-done command says what it left); 2 refused for safety (above); 3 `doctor` found a wrong setting; 6 not found (no such user or vault); 7 exists with other settings (a vault with another owner, a user with another password, a database that is not a vault this command made); 8 the credentials are wrong or not a server admin's; 9 the server does not answer. With `--json` a failure is also printed on stdout as `{"error": {"kind", "exit", "message"}}`, `kind` being `error`, `refused`, `not_found`, `conflict`, `auth` or `unreachable`.
 - `flush` and `wait`: 0 stored, or the condition holds; 1 an error (a command line that does not parse, as for every command, or a revision that is not one); 2 blocked until a person acts (a safety stop, the upstream stop, a remote lock, a gate's refusal, a paused vault, a revision a local edit or a conflict holds back, a revision on another branch or whose history the server cannot give, a file not synced here); 3 (`flush`) done, but not everything is on the server; 124 the timeout ran out (as `timeout(1)`).
 
 </details>
@@ -621,15 +677,15 @@ Exit codes:
 | Path | What |
 |---|---|
 | `crates/livesync-model` | Pure model: doc types, path→ID, chunk IDs, the splitter, decompression codec, gate evaluation, milestone registration, folder scope |
-| `crates/livesync-remote` | CouchDB over HTTP (reqwest + rustls with bundled webpki roots): `_changes`, `_all_docs`, `_local` docs, backoff |
+| `crates/livesync-remote` | CouchDB over HTTP (reqwest + rustls with bundled webpki roots): `_changes`, `_all_docs`, `_local` docs, backoff, and any server path for `lsync admin` |
 | `crates/livesync-engine` | Pull and push loops, daemons, SQLite index, vault file operations; platform seams (`Watcher`, `FsRules`) |
 | `crates/livesync-host` | Hosting vaults for every front-end: one supervisor per vault (retries from 15 s to 15 min), accounts and vaults (`lsync.toml`), the secret stores, migration from profile files, the service (reload, pause, commands, events, flush and wait), the control socket with its protocol and client, and notifications |
-| `crates/lsync` | The CLI, including `serve`, the routing through the control socket, `flush` and `wait`, the status bar output, `probe` and the account and vault commands |
+| `crates/lsync` | The CLI, including `serve`, the routing through the control socket, `flush` and `wait`, the status bar output, `probe`, the account and vault commands, and `lsync admin` |
 | `crates/livesync-ffi` | UniFFI surface for the app over `livesync-host`: one engine per profile, connect test, status, logs |
 | `crates/uniffi-bindgen` | UniFFI's Kotlin binding generator, pinned to the same version |
 | `android/` | The Android app (Kotlin, Compose): foreground service, onboarding, vault list, status screens |
 | `tools/golden` | Node program pinned to `@vrtmrz/livesync-commonlib` 0.2.1; it emits the fixtures in `fixtures/golden` |
-| `scripts/` | APK and Termux builds, dev-database environment, a vault comparison script, and `interop.sh` (the M2 scenarios against the official CLI) |
+| `scripts/` | APK and Termux builds, dev-database environment, a vault comparison script, `interop.sh` (the M2 scenarios against the official CLI) and `admin-interop.sh` (`lsync admin` against the dev container and the official CLI) |
 | `install.sh`, `pkg/` | The install script, and the AUR package, Homebrew formula and Docker image, published at each release ([`pkg/README.md`](pkg/README.md)) |
 
 Build and test instructions are in [AGENTS.md](AGENTS.md).

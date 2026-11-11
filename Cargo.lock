@@ -1334,6 +1334,7 @@ name = "livesync-remote"
 version = "0.1.0"
 dependencies = [
  "livesync-model",
+ "percent-encoding",
  "rand 0.8.8",
  "reqwest",
  "serde",
@@ -1371,6 +1372,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "clap",
  "futures",
  "libc",

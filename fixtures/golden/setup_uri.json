@@ -1,0 +1,36 @@
+{
+ "meta": {
+  "generator": "tools/golden/generate.mjs",
+  "package": "@vrtmrz/livesync-commonlib",
+  "version": "0.2.1"
+ },
+ "cases": [
+  {
+   "name": "ascii",
+   "passphrase": "correct horse battery staple",
+   "json": "{\"couchDB_URI\":\"https://couch.example.invalid\",\"couchDB_USER\":\"alice\",\"couchDB_PASSWORD\":\"synthetic-password-1\",\"couchDB_DBNAME\":\"notes-alice\",\"remoteType\":\"\",\"encrypt\":false,\"passphrase\":\"\",\"usePathObfuscation\":false,\"pathNormalizationVersion\":0,\"customChunkSize\":0,\"hashAlg\":\"xxhash64\",\"chunkSplitterVersion\":\"v3-rabin-karp\",\"handleFilenameCaseSensitive\":false,\"encryptedCouchDBConnection\":\"\",\"encryptedPassphrase\":\"\",\"configPassphraseStore\":\"\",\"encryptedIdDerivationKey\":\"\"}",
+   "pbkdf2_salt": "3aabac26af231a716c915d31183ebcd2ef51229d724fdbd96f396eae2bc8222f",
+   "iv": "2ad72a18c937e9d737a6aeec",
+   "hkdf_salt": "a04429f446518d6c6b2cb7870bc2606471e4aeffaa30968904804fd3b66d8a91",
+   "uri": "obsidian://setuplivesync?settings=%25%24OqusJq8jGnFskV0xGD680u9RIp1yT9vZbzlurivIIi8q1yoYyTfp1zemruygRCn0RlGNbGsst4cLwmBkceSu%2F6owlokEgE%2FTtm2KkfEuDJxhOL4JPGICiyd98Aze%2FgH03Pjtc1qf7ybm4qFG0PRgJtq6Oneh3NwRFjinT0x9BV1lDEM7vJ2rea5PkvzAxrYolh2EPgroJLhq07aFKA5oY37IF0yW%2FO0SJK3JEpyJw1Fb8ki%2BAtCHFOrayn0AL0%2FeHNDHRr2ZQ82J2DKJ8HidIm29C1Q1JV0zVVgcdlyVnvHsYmiFaelPSTsSYNVWHTSKtLl3E%2BSs8Seu3pVg5Iz8Dp3QQg0H72oTJ6ncT2HbfcWxxugb8OR%2F2xXb48Ka52XLV9whzQTAp81tY7mwaNp4rGRHBK1aapEUro6GiEkaezVq1H2Z%2FVzeXctkc3Xbehy%2Fe2kDwZTaaypMjC5yH%2FZu5Ege0Dyzx1fyQvhuF2y57hb78tYy3epi9v8GluTffD2GO%2Fa%2F5%2FUNhT1i4ZJyDeTMvnPPaH%2FkDBr8MlQM2gM%2Bmsw23Gd96ZOmMmfvgExtg%2FA2Lyv3UhkvZDOmjpzmQEgkBdxTPPa55KX%2BTigQp%2BW1g23NUwXtNiBvBUcmmkgVXBua0HTMfa1S7gEUa7JYaiGjXdh%2B8d5euObMdWd5MWy44%2F693wRJ3BwaeTIDLOrZqMWPuZ%2FCbQPaoGV4MlYo1z4jicsPrQebJYo68nwfUz06pdm4Cf8cPNQuJQY%3D "
+  },
+  {
+   "name": "unicode",
+   "passphrase": "pässphrase 😀",
+   "json": "{\"couchDB_URI\":\"https://couch.example.invalid\",\"couchDB_USER\":\"alice\",\"couchDB_PASSWORD\":\"pä😀ss\",\"couchDB_DBNAME\":\"notes-alice\",\"remoteType\":\"\",\"encrypt\":false,\"passphrase\":\"\",\"usePathObfuscation\":false,\"pathNormalizationVersion\":0,\"customChunkSize\":0,\"hashAlg\":\"xxhash64\",\"chunkSplitterVersion\":\"v3-rabin-karp\",\"handleFilenameCaseSensitive\":false,\"encryptedCouchDBConnection\":\"\",\"encryptedPassphrase\":\"\",\"configPassphraseStore\":\"\",\"encryptedIdDerivationKey\":\"\"}",
+   "pbkdf2_salt": "3aabac26af231a716c915d31183ebcd2ef51229d724fdbd96f396eae2bc8222f",
+   "iv": "5ed28fcba044974e9e92825a",
+   "hkdf_salt": "815a794cc52691e52c4ef8025df0d1b3c8d9a639351155811b2c5e249aa211b1",
+   "uri": "obsidian://setuplivesync?settings=%25%24OqusJq8jGnFskV0xGD680u9RIp1yT9vZbzlurivIIi9e0o%2FLoESXTp6SglqBWnlMxSaR5SxO%2BAJd8NGzyNmmOTURVYEbLF4kmqIRsRztqt%2FqaqQDSKuZZE50fwkzSeSL32ybTTpHsLusZFCK1ewGs5lVsN11BdqAeEOGcluLyDmT0aEMmFiNpWhCVi3DMvOwGhP2vt3HsD0eRxWV6tkWSczUxLHtdHvzHfY69F31YkOqub9Fl0BVCXHcd38JSzaLiiqD18G%2BPwGnBs8jyQl%2Fy9YSCOx%2BYFY6Motcdf3EioK2KAOj%2FUGAuT5ugUJrjXxf5lYisYvxsuVZZ%2FCqr8fCkhVM0v2WJOe9my3fd%2FL9fnv8OkjLMC6Nl%2FLDg09Jw8Sjxhha9bjb%2BIgB%2FoB3EN3AIKfooT6zYbQkaKpa%2BEuyvtNacCxICgoMTzxxm5dvXr3KnSJAxtPfibEFod9%2FVRG%2Bw0MNal0s%2FUuHjuaWejmFbBt0GZYnrfHzKe2dmZk%2BO%2Bu0yLvEl7UFTyVdFcVe5ikt8XU6cL4MWtsInDkzKCf3dT0QUAnLnjjtPv3Zf354LMAEw5GovH%2Fou0bicdMg8YY2dtWvTEs5V%2BAIw8OBmWiwS77ONaeon4Beg4UMmhTZFsInSNLFchG1LHq863GBQ9qEfmPy15ectrfQwqJi9r9lHnuxUz6MD7wKcZIOvtfi1qaSxDobD1moPhAIkTfmlSxyb2qDLKhpfmSIMc5gdXqh "
+  },
+  {
+   "name": "no-password",
+   "passphrase": "x",
+   "json": "{\"couchDB_URI\":\"https://couch.example.invalid\",\"couchDB_USER\":\"alice\",\"couchDB_PASSWORD\":\"\",\"couchDB_DBNAME\":\"notes-alice\",\"remoteType\":\"\",\"encrypt\":false,\"passphrase\":\"\",\"usePathObfuscation\":false,\"pathNormalizationVersion\":0,\"customChunkSize\":0,\"hashAlg\":\"xxhash64\",\"chunkSplitterVersion\":\"v3-rabin-karp\",\"handleFilenameCaseSensitive\":false,\"encryptedCouchDBConnection\":\"\",\"encryptedPassphrase\":\"\",\"configPassphraseStore\":\"\",\"encryptedIdDerivationKey\":\"\"}",
+   "pbkdf2_salt": "3aabac26af231a716c915d31183ebcd2ef51229d724fdbd96f396eae2bc8222f",
+   "iv": "5bfe50a4d7785e4d32e832ad",
+   "hkdf_salt": "bb76ba3f7f09fd3580457785ab459ebfba36f4370a868058e3e488ece2a07b1a",
+   "uri": "obsidian://setuplivesync?settings=%25%24OqusJq8jGnFskV0xGD680u9RIp1yT9vZbzlurivIIi9b%2FlCk13heTTLoMq27dro%2Ffwn9NYBFd4WrRZ6%2Fujb0NwqGgFjj5Ijs4qB7Gvz2JTl3M%2FPehEy%2FT%2FKgW99vQJnFCstCjuDPSdxw%2FALp2u2tXvBBGD04ShgFseXD%2Fxorzn9Q5DT4%2BtLANg6XWfKLCh%2FehD8sjboFE8%2F6glb0PqyjdQpCAnB2eQGyzwynkjSPm%2B516x5mvJ69HQDxJ2Nc5vDbDdypxC%2F4%2B4gDl0zzVkim9zz9z%2Fwse1aP0UH%2BkSNdNQ8kBlpVOgck7YhpBB3ULdIWuJ4T6f1Iq6z1x5AHSkbCn1zKgzO4pmoUYG%2FiR%2FSfikNISJYBwosqiZdcAuGo8osnPEYfNW%2FHy1NsIaKfd71NR%2FlVqt4TYRGOcmffuh2ldVph52rKXxrACB7WLsQL0Mw8wtFnp%2Feb52irSROCnSiNrjzxKBqCkNZzFuNK%2FvdZxP7%2FDSWbZ4lPHtuQ8RwXEMvVbXP3S%2FsJvTmvAGD2UVdVgYGpk%2FUjfWsKHBSAHcKkwYkFUPTRlIpT6vh2nNbNs4BqYO%2FM7MAc0nlp6dDltqb6AmtpCop%2FZsMvQK8F8uzYjJNpH4PZn%2BE526Ht%2FNxZ8tqehOvz7Us4RXjWwjh0Ld7fA5lE71QvSJKffpuzOO8frOJEHvhdGqJoGhgGQaP0vcTdvn1MFMf6%2Fo6mCn9Y0l00F2xGuBz0 "
+  }
+ ]
+}

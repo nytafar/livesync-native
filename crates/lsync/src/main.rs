@@ -1,5 +1,6 @@
 //! `lsync`: Linux/Termux CLI over the LiveSync engine.
 
+mod admin;
 mod adopt;
 mod bar;
 mod config;
@@ -247,6 +248,12 @@ enum Cmd {
     /// password into the secret store). Settings lsync cannot honour stop
     /// it. The vault is added disabled: take its folder over with `adopt`
     Import(import::ImportArgs),
+    /// Administer the CouchDB server: check and fix its settings
+    /// (doctor), users, and vaults (create, share, unshare, ls, rm,
+    /// setup-uri). Credentials come only from LSYNC_ADMIN_URL,
+    /// LSYNC_ADMIN_USER and LSYNC_ADMIN_PASSWORD (or --env-file), never from
+    /// lsync.toml or the command line
+    Admin(admin::AdminArgs),
     /// Take over a folder another client kept in sync, before its first
     /// sync here: files identical to the server's are adopted with no
     /// transfer, and the first sync runs. --dry-run only compares and says
@@ -351,6 +358,18 @@ fn keyring_may_prompt(cmd: &Cmd, terminal: bool) -> bool {
 }
 
 fn run(cli: Cli, matches: &clap::ArgMatches) -> Result<u8> {
+    if let Cmd::Admin(args) = cli.cmd {
+        // The server admin's credentials never mix with a vault's settings:
+        // nothing from lsync.toml, the secret stores or the vault flags.
+        let given = admin_flags_given(matches);
+        if !given.is_empty() {
+            bail!(
+                "`lsync admin` takes the server and a server admin's credentials only from LSYNC_ADMIN_URL, LSYNC_ADMIN_USER and LSYNC_ADMIN_PASSWORD (or --env-file); leave out {}",
+                given.join(", ")
+            );
+        }
+        return Ok(admin::run(args));
+    }
     let mut overrides = cli.overrides.clone();
     if cli.system {
         livesync_host::control::use_system_service();
@@ -678,7 +697,8 @@ fn run(cli: Cli, matches: &clap::ArgMatches) -> Result<u8> {
         | Cmd::Resume { .. }
         | Cmd::SyncNow { .. }
         | Cmd::Reload { .. }
-        | Cmd::Events { .. } => unreachable!("dispatched above"),
+        | Cmd::Events { .. }
+        | Cmd::Admin(_) => unreachable!("dispatched above"),
     }
 }
 
@@ -938,6 +958,27 @@ fn settings_given(matches: &clap::ArgMatches) -> Vec<String> {
             )
         })
         .map(|a| format!("--{}", a.get_long().unwrap_or(a.get_id().as_str())))
+        .collect()
+}
+
+/// The global options given on the command line to `lsync admin`, which
+/// takes none of them (`--password` above all).
+fn admin_flags_given(matches: &clap::ArgMatches) -> Vec<String> {
+    let probe = <config::Overrides as clap::Args>::augment_args(clap::Command::new("probe"));
+    let mut ids: Vec<(String, String)> = probe
+        .get_arguments()
+        .map(|a| {
+            let id = a.get_id().as_str().to_string();
+            let long = format!("--{}", a.get_long().unwrap_or(&id));
+            (id, long)
+        })
+        .collect();
+    for id in ["vault", "profile", "config", "system"] {
+        ids.push((id.into(), format!("--{id}")));
+    }
+    ids.into_iter()
+        .filter(|(id, _)| on_command_line(matches, id))
+        .map(|(_, long)| long)
         .collect()
 }
 
