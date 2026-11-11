@@ -6,15 +6,16 @@ lsync writes every document in the format of the [Self-hosted LiveSync](https://
 
 | Client | Version | How |
 |---|---|---|
-| Self-hosted LiveSync plugin | 1.0.46 (the newest known to work), on databases set up before it | shares `livesync-commonlib` 0.4.0 with the official CLI of the same release |
-| Official LiveSync CLI | 1.0.46-cli (release tag `1.0.46`) | `scripts/interop.sh`, every scenario |
+| Self-hosted LiveSync plugin | 1.0.49 (the newest known to work), on databases set up before 1.0.46 or made by `lsync admin vault create` | shares `livesync-commonlib` 0.4.3 with the official CLI of the same release |
+| Official LiveSync CLI | 1.0.49-cli (release tag `1.0.49`) | `scripts/interop.sh`, every scenario; `scripts/admin-interop.sh` |
+| Official LiveSync CLI | 1.0.46-cli (release tag `1.0.46`) | `scripts/interop.sh`, every scenario; `scripts/admin-interop.sh` |
 | Official LiveSync CLI | 1.0.40-cli | `scripts/interop.sh`, every scenario |
 | `livesync-commonlib` | 0.2.1 | the golden vectors (`tools/golden`) |
 | CouchDB | 3.x | the dev container and the weekly job (3.5) |
 
 Databases at generation 12 (no feature list) and 13 with an empty `used_features` are supported. Plugin releases from 0.25 on have written databases lsync syncs with.
 
-**New databases from 1.0.46 on.** A plugin or CLI from 1.0.46 that sets up a new, empty database gives it NFC path identity (`pathNormalizationVersion` 1, the feature `nfc-path-identity-v1`, generation 13). lsync does not implement that yet and refuses such a database (interop scenario S11 checks the message). A 1.0.46 device that joins an existing database keeps that database's path identity, so databases set up before 1.0.46 stay compatible. To set up a new database that lsync can sync, set `pathNormalizationVersion` to 0 in the first device's settings before its first sync, as `scripts/interop.sh` does.
+**New databases from 1.0.46 on.** A plugin or CLI from 1.0.46 that sets up a new, empty database gives it NFC path identity (`pathNormalizationVersion` 1, the feature `nfc-path-identity-v1`, generation 13). lsync does not implement that yet and refuses such a database (interop scenario S11 checks the message). A 1.0.46 device that joins an existing database keeps that database's path identity, so databases set up before 1.0.46 stay compatible. To set up a new database that lsync can sync, make it with `lsync admin vault create`, or set `pathNormalizationVersion` to 0 in the first device's settings before its first sync, as `scripts/interop.sh` does.
 
 `TESTED_PLUGIN_VERSION` in `crates/livesync-model/src/gate.rs` is the version the refusals name; change it with this table.
 
