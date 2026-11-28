@@ -3,6 +3,7 @@
 mod adopt;
 mod bar;
 mod config;
+mod conflicts;
 mod doctor;
 mod handoff;
 mod import;
@@ -228,6 +229,14 @@ enum Cmd {
         /// Print JSON (every path)
         #[arg(long)]
         json: bool,
+    },
+    /// Open conflicts in the vault's database: list them, show one with a
+    /// merge view, resolve them (keep a leaf, merged content, the automatic
+    /// rules, a plan), and the log of resolutions. Works on the server only:
+    /// never writes the vault folder, also for a vault lsync does not run here
+    Conflicts {
+        #[command(subcommand)]
+        cmd: conflicts::ConflictsCmd,
     },
     /// Interactive on-device check: does Obsidian see outside writes, and does
     /// file watcher see Obsidian's saves?
@@ -632,6 +641,7 @@ fn run(cli: Cli, matches: &clap::ArgMatches) -> Result<u8> {
             run_sync(&engine, json, true).await
         }),
         Cmd::AllowDeletes { stop, json } => rt()?.block_on(allow_deletes(&sel, &cfg, &ctx.dirs, stop, json)),
+        Cmd::Conflicts { cmd } => conflicts::run(&sel, &cfg, &ctx.dirs, cmd),
         Cmd::Adopt {
             dry_run,
             json,
@@ -1705,7 +1715,7 @@ fn print_status(s: &livesync_engine::Status) {
         }
     }
     if !s.conflicted.is_empty() {
-        println!("conflicted (resolve with an official client):");
+        println!("conflicted (resolve with `lsync conflicts`):");
         for r in &s.conflicted {
             println!("  {}  — {}", r.path, r.note.as_deref().unwrap_or(""));
         }

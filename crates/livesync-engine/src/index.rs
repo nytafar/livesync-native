@@ -343,6 +343,21 @@ impl Index {
         Self::init(conn)
     }
 
+    /// An existing index, for reading only (another process may run the
+    /// engine on it): nothing is created, migrated or written.
+    pub fn open_read_only(path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(Index {
+            conn,
+            applied: Default::default(),
+            sink: None,
+        })
+    }
+
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -808,6 +823,25 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_index_reads_back_read_only_and_one_in_use_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("index.sqlite");
+        {
+            let ix = Index::open(&p).unwrap();
+            ix.upsert(&row("a.md", "a.md")).unwrap();
+        }
+        let ro = Index::open_read_only(&p).unwrap();
+        assert_eq!(ro.by_doc("a.md").unwrap().unwrap().base_rev.as_deref(), Some("1-a"));
+        assert!(ro.set_meta("x", "y").is_err(), "read-only");
+        // While another connection writes (an engine running the vault).
+        let rw = Index::open(&p).unwrap();
+        rw.upsert(&row("b.md", "b.md")).unwrap();
+        let ro2 = Index::open_read_only(&p).unwrap();
+        assert!(ro2.by_doc("b.md").unwrap().is_some());
+        assert!(Index::open_read_only(&dir.path().join("none.sqlite")).is_err());
+    }
 
     fn row(path: &str, id: &str) -> FileRow {
         FileRow {

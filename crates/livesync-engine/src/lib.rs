@@ -11,6 +11,7 @@
 pub mod access;
 pub mod activity;
 pub mod adopt;
+pub mod conflicts;
 pub mod engine;
 pub mod filters;
 pub mod flush;

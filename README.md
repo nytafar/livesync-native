@@ -93,6 +93,7 @@ A database that a plugin or CLI from 1.0.46 on set up new is refused for now (NF
 | `lsync doctor` | Check the config, the secret stores, the vault folders, the watch limit and the service. |
 | `lsync import FILE` | The plugin's `data.json` or the official CLI's `settings.json` to an account and a vault. |
 | `lsync adopt [--dry-run]` | Take over a folder that is already in sync, before its first sync here. |
+| `lsync conflicts list\|show\|resolve\|history\|undo` | Open conflicts on the server: list them, show one with a merge view, resolve them (keep a leaf, merged content, the automatic rules, a plan). |
 | `lsync serve`, `lsync service install\|uninstall\|status\|logs` | The service, and installing it. |
 | `lsync account add\|ls\|passwd\|rm`, `lsync vault add\|ls\|edit\|enable\|disable\|rm` | Edit `lsync.toml`, keeping its comments. |
 | `lsync pause`, `resume`, `sync-now`, `reload`, `events` | Talk to the running service. |
@@ -109,7 +110,7 @@ With more than one vault, name one: `lsync --vault notes sync`. `flush` and `wai
 
 ## Safety
 
-- **It never overwrites or deletes a local edit it has not synced.** If the server changed too, your edit becomes a conflict for the desktop plugin to resolve.
+- **It never overwrites or deletes a local edit it has not synced.** If the server changed too, your edit becomes a conflict, which `lsync conflicts` (or the desktop plugin) resolves.
 - **The upstream guard.** Before every write session (at start, after every reconnect, and every 5 minutes) it reads the database's version document, `used_features` and the milestone's tweaks. A newer generation, an unknown feature or setting, or a setting that changed stops that vault, and only that vault, with a message naming what changed and the newest plugin version known to work. It resumes by itself once the remote is compatible again. A weekly CI job runs the interop scenarios against the latest upstream release ([`COMPATIBILITY.md`](COMPATIBILITY.md)).
 - **The plugin guard.** Two-way sync refuses an Obsidian vault whose config folder (`.obsidian/`, or another one a device uses) has Self-hosted LiveSync enabled: two clients would write the same folder and database. `--allow-plugin` (or `allow_plugin = true`) is for a deliberate handover.
 - **The mass-delete stop.** A pass that would delete more than 20 files with no known destination, when they are also more than half of what it tracks, stops and asks; so does one that finds the synced folders empty and would delete 3 or more. The service judges a burst of deletes as one, so a slow wipe still meets the stop. `lsync status` shows the stop and `lsync allow-deletes` confirms exactly the files it lists. Moves into `.trash/` and renames never count.
@@ -207,7 +208,7 @@ End-to-end encryption (V2, as the plugin and CLI write it by default) works in e
 Not yet:
 - path obfuscation, V1 encryption, encrypted internal metadata and NFC path identity; such databases are refused;
 - setup URIs and QR codes (`lsync import` reads the settings files);
-- merging conflicts: they are left for the desktop plugin;
+- merging conflicts while syncing: the engine reports them, and `lsync conflicts` resolves them by command;
 - Hidden File Sync and Customisation Sync (`.obsidian/`);
 - code signing and notarisation on macOS, and an app-store listing for Android.
 
@@ -217,7 +218,7 @@ Not yet:
 <summary>What the engine does, in detail</summary>
 
 - Follows the database's `_changes` feed with a `_selector` that leaves out chunks, then fetches chunks on demand through `POST _all_docs {keys}`.
-- **Pushes local changes** the way the official clients store them: the `v3-rabin-karp` splitter ported byte for byte (so chunk IDs match and deduplicate), chunks uploaded before the metadata that names them, metadata written against the revision the file was synced at. If the remote moved on meanwhile, the local edit is stored as a child of that revision instead (a conflict the desktop plugin resolves); nothing is overwritten.
+- **Pushes local changes** the way the official clients store them: the `v3-rabin-karp` splitter ported byte for byte (so chunk IDs match and deduplicate), chunks uploaded before the metadata that names them, metadata written against the revision the file was synced at. If the remote moved on meanwhile, the local edit is stored as a child of that revision instead (a conflict, for `lsync conflicts` or the desktop plugin); nothing is overwritten.
 - **Deletes are soft deletes** (`deleted: true`) against the synced revision, only for files that were in sync. A remote delete moves the local file into the trash (see "What syncs" below). A move into `.trash/` is Obsidian's delete; a move out of the synced folders (or into another dot-folder) is not a delete. A pass that would delete more than 20 files with no known destination (`MASS_DELETE_MIN`), when they are also more than half of the tracked files, stops and asks instead, as does one that finds the synced folders empty and would delete 3 or more.
 - Watches the vault (one watch per folder, never `.obsidian/` nor a folder an ignore file ignores as a whole), waits until a file has been stable for 2 s, and rescans every 15 minutes in case an event was missed.
 - **Notices a dead connection quickly.** The longpoll asks CouchDB for a heartbeat every 10 s and reconnects after 25 s without one, so a link that died in sleep or a Wi-Fi switch is noticed within 25 s. When the wall clock jumps 10 s or more past the monotonic clock, the machine slept: it drops its connections, reconnects and rescans the vault at once. The Android app keeps a 30 s heartbeat (each heartbeat wakes the radio) with a 75 s timeout, and relies on the system's network callbacks instead of the clock check; a network change also drops the pooled connections. Both timeouts stay below the HTTP read timeout (90 s), so a dead longpoll is noticed by its own check. Each reconnect runs the gates again. All three are per-vault settings (below).
@@ -452,6 +453,59 @@ notes/plan.md is at 3-9f2c41e0b8a5d7c6e4f1a2b3c4d5e6f7 (after 0.4s)
 </details>
 
 <details>
+<summary>Conflicts: list, show, resolve</summary>
+
+A document with more than one live revision (leaf) is a conflict: two devices edited the same version, or a device pushed its own copy beside the server's (an adopt, a device that started over). The engine keeps the local file and reports the conflict; `lsync conflicts` resolves it by command. It works on the server only, as the plugin's resolution does: it never writes the vault folder, also for a vault that is disabled or that another client syncs on this machine. A vault the service runs takes the result from the changes feed at once, a vault synced now and then at its next pull, and the plugin and the other devices as any remote change.
+
+```sh
+$ lsync conflicts list
+2 open conflict(s) in vault notes (database notes):
+notes/a.md  [2 leaves, no base]  identical: keeps the winner, removes the rest
+notes/b.md  [2 leaves, no base]  open: no_base (no common ancestor: only identical content resolves by itself)
+$ lsync conflicts resolve --auto                  # what the rules resolve; the rest stays open (exit 3)
+$ lsync conflicts show notes/b.md                 # base, winner, losers, and a merge with markers
+$ lsync conflicts resolve notes/b.md --keep 1-4f0c   # or --content-file merged.md
+```
+
+- **`list [--json]`**: every open conflict in the vault's folder scope, with its leaves (revision, mtime, size, deleted, content hash; the winner first), whether the winner and the first loser share a base, and what the automatic rules would do: `identical`, `keep` (a leaf), `merged`, or `open` with the reason.
+- **`show PATH [--json]`**: the base, the winner and the losers, and for each loser a `merge3` text of it with the winner: the merged file with diff3 markers (`<<<<<<<`, `|||||||`, `=======`, `>>>>>>>`) around only the hunks both sides changed, so an agent edits just those. Without a base every difference is marked; binary or deleted leaves have no text view.
+- **`resolve`** with one of:
+  - `--keep REV PATH`: keep that leaf's content (a unique prefix of the revision is enough), remove every other leaf. `--keep local` is the leaf this machine's index has the file at (refused for a vault lsync keeps no index of here, and for a file with local changes not yet pushed); `--keep remote` is the other leaf, where there are exactly two. `--keep both` is not offered: no conflict copies are written into the vault;
+  - `--content-file FILE PATH`: store the file's bytes as the content, remove every other leaf;
+  - `--auto [PATH...]`: apply only what the rules resolve (every open conflict, or the paths given), report the rest as open;
+  - `--plan FILE`: a batch (below).
+  
+  Every mode takes `--dry-run`, which decides and reports and writes nothing (on the server or in the log), and `--json`.
+- **The rules** (spec D9, the `livesync-merge` crate): the winner against each loser in upstream's order (generation, then mtime, then revision), one pair at a time, until all are resolved or one needs a person. Identical content and deleted flag (compared after reassembly, so different chunking or a binary file's base64 pieces do not matter) resolves with or without a base; an edit beats a delete; with a base, Markdown and text merge by lines, frontmatter key by key, `.json` and `.canvas` as objects. Without a base, or for binary files, anything that is not identical stays open. The base is the newest common ancestor whose body the server still has, else (for a vault lsync syncs here) the revision as this machine's history recorded it.
+- **On the wire, as the plugin does it:** content that is not already the winner's is stored on the winning leaf (against its revision, mtime now; chunks uploaded first, in the format the plugin reads, encrypted for an end-to-end encrypted vault); then each removed leaf is deleted against its own revision. When the kept content is the winner's, only the deletions are written. A document that changed since it was read is never overwritten: that write is refused and the item reported as `changed`, and a crash between the writes leaves a conflict that resolves again, never a lost side.
+- **A pull-only vault** only lists and shows (and dry-runs); resolving writes to the server. A locked database (rebuilt elsewhere) is resolved as it is now, with a warning: the lock makes devices fetch again before they sync, and resolving on the server is no device's sync.
+- **End-to-end encryption** works as in sync: the vault's passphrase (or `LSYNC_PASSPHRASE`) is checked against the database before anything is read, a missing salt is never created, and a wrong or missing passphrase is refused (exit 2).
+
+**The log and undo.** Every resolution that wrote something is appended to `conflicts.jsonl` in the vault's state folder (`$XDG_STATE_HOME/lsync/<vault>/`, or the service's state folder for a vault it runs), one JSON object per line: `id` (counting up), `time` (UTC), `time_ms`, `vault`, `database`, `doc_id`, `path`, `how` (`auto`, `keep`, `content`, `undo`), `rule` (for `auto` the deciding rule: `identical`, `edit_beats_delete`, `lines`, `frontmatter`, `object`; else `keep`, `content`, `undo`), `choice` (the `--keep` value or the content file), `winner_rev` (the winner it started from), `written_rev` (the new winner, when content was stored), `kept_rev` (the leaf whose content the winner holds; `null` for new content), `removed_revs`, `content_hash` (xxh64 of the content kept, as the index hashes files), `removed_hashes` (per removed leaf) and `undoes`. `lsync conflicts history [--json]` lists it. `lsync conflicts undo ID [--rev REV] [--dry-run]` brings a removed leaf back as the current content: it reads the removed leaf's body from the server (or this machine's history once compaction removed it), checks it against the logged hash, and stores it on the current winner; the document must not be in conflict again.
+
+**Plans.** `--plan FILE` reads JSON and applies its entries in order, after checking every entry first:
+
+```json
+{
+  "vault": "notes",
+  "resolutions": [
+    {"path": "notes/a.md", "keep": "2-4f0c...", "leaves": ["3-91ab...", "2-4f0c..."], "note": "the older one is right"},
+    {"path": "notes/b.md", "content_file": "merged/b.md"},
+    {"path": "notes/c.md", "content": "inline text\n"},
+    {"path": "notes/d.md", "auto": true}
+  ]
+}
+```
+
+Each entry has `path` and exactly one of `keep` (a revision, `local` or `remote`), `content_file` (relative to the plan's folder), `content` or `auto: true`. `leaves`, optional, is the set of live leaves the entry was planned against: when the document has others now, the entry is skipped as `changed`. `vault`, optional, refuses the plan for another vault. `note` is ignored. The agent flow: `list --json` and `show --json` for every conflict, write the merges and a plan, show it to a person, `resolve --plan plan.json --dry-run`, then without `--dry-run`.
+
+**JSON.** `list --json`: `vault`, `database`, `served` (the service runs the vault), `index` (lsync keeps an index of it here), `locked` (the database's milestone is locked), `conflicts` (each `path`, `id`, `leaves` [`rev`, `winner`, `path`, `mtime`, `size`, `deleted`, `type`, `hash`, `error` for an unreadable leaf], `has_base`, `base` [`rev`, `mtime`, `size`, `deleted`, `source`: `server` or `history`, or `null`], `auto` [`outcome`, `rule`, `keep_rev`, `reason`, `detail`, `pairs`: per pair `left`, `right`, `base`, `rule`, `outcome` (`identical`, `keep`, `write`, `open`), `keep` (`left`/`right`), `reason`, `detail`, `deviations`]) `unreadable` (documents in conflict that cannot be read, with `path` and `error`) and `summary` (`open`, `auto_resolvable`, `stay_open`, `unreadable`). `show --json`: `path`, `id`, `base`, `winner`, `losers` (as `leaves`), `auto`, and `merge3` (per loser: `left`, `right`, `base`, `text`, `conflicts`, the number of marked hunks; `text` is `null` without a text view). `resolve --json`: `vault`, `database`, `served`, `index`, `locked`, `dry_run`, `summary` (`items`, `resolved`, `unresolved`), `note`, and `results`, each with `path`, `id`, `status` (`resolved`, `would_resolve`, `open`, `not_conflicted`, `changed`, `refused`, `failed`: an error for this item, which does not stop the others), `how`, `rule`, `keep` (`winner`, `leaf`, `content`), `kept_rev`, `writes_content`, `written_rev`, `removed` (in a dry run: what it would remove), `not_removed`, `remaining` (leaves still live besides the winner), `content_hash`, `reason`, `detail` and `log_id`. An `open` item from `--auto` may still have had its first pairs applied (`removed`).
+
+**Exit codes.** 0: done (`resolve`: every item resolved, would be, or was not in conflict); 1: an error, a command line or plan that does not parse, a pull-only vault asked to resolve; 2: refused by the gate (a wrong or missing passphrase, a database lsync cannot read); 3 (`resolve`, `undo`): some item stays open, changed meanwhile, was refused or failed.
+
+</details>
+
+<details>
 <summary>Status bars and notifications</summary>
 
 `lsync status --follow --waybar` prints one [Waybar](https://github.com/Alexays/Waybar) JSON line whenever the state of the service's vaults changes (`--vault NAME` for one). `class` and `alt` are the most pressing state of any vault: `stopped` (a safety stop, the upstream stop or a remote lock: something to act on), `error` (a vault fails or cannot run, or the server answers but refuses it, as with a wrong password), `conflict`, `offline` (the server cannot be reached), `syncing`, `paused`, `ok`, or `off` (no service; it keeps looking for one). The tooltip has a line per vault. A Waybar module:
@@ -626,7 +680,8 @@ Exit codes:
 - 2: refused by a gate (`adopt`: also a take-over that must not go ahead).
 - 3: pull or sync finished, but something needs attention (dirty or pending files, local files that cannot sync, a safety stop). (`reload` exits 0 once the new config is applied, and names any vault that cannot run; it fails only when the service cannot read the config, which then changes nothing.)
 - 4: probe failed or was inconclusive.
-- 5: `allow-deletes`: the stop shown is not the one given; nothing was allowed. (`allow-deletes` exits 1 when no safety stop is shown.)
+- 5: `allow-deletes`: the stop shown is not the one given; nothing was allowed.
+- `conflicts`: 0 done; 1 an error; 2 refused by the gate; 3 (`resolve`, `undo`) some item stays open, changed meanwhile or was refused (see "Conflicts: list, show, resolve" under Reference). (`allow-deletes` exits 1 when no safety stop is shown.)
 - `flush` and `wait`: 0 stored, or the condition holds; 1 an error (a command line that does not parse, as for every command, or a revision that is not one); 2 blocked until a person acts (a safety stop, the upstream stop, a remote lock, a gate's refusal, a paused vault, a revision a local edit or a conflict holds back, a revision on another branch or whose history the server cannot give, a file not synced here); 3 (`flush`) done, but not everything is on the server; 124 the timeout ran out (as `timeout(1)`).
 
 </details>

@@ -515,6 +515,17 @@ impl Mock {
         format!("{}-{r}", n + 1)
     }
 
+    /// Store a document as an independent root `1-<hash>` beside whatever
+    /// the document has (a conflict with no common ancestor, as an adopt or
+    /// a device that started over makes).
+    pub fn put_root(&self, mut doc: Value, hash: &str) -> String {
+        doc["_rev"] = json!(format!("1-{hash}"));
+        doc["_revisions"] = json!({"start": 1, "ids": [hash]});
+        self.state.lock().unwrap().import(doc);
+        self.notify.notify_waiters();
+        format!("1-{hash}")
+    }
+
     /// Store chunks for `pieces` and return their IDs.
     pub fn put_chunks(&self, pieces: &[&str]) -> Vec<String> {
         pieces

@@ -35,6 +35,10 @@
 #   S11 the upstream guard on the CLI's own defaults: a database the CLI sets
 #       up untouched is synced, or (when it turns features on) refused with a
 #       message naming each feature and the newest plugin version known to work
+#   S12 conflicts made with the CLI, listed by `lsync conflicts` and resolved by
+#       one plan (merged content from a file, and the local leaf), are no
+#       longer conflicted for the CLI,
+#       which reads the kept content; lsync's own folder gets it at its next sync
 #   E1  end-to-end encryption (V2, no path obfuscation), CLI -> lsync: a
 #       database the CLI encrypts (generation 12, no syncinfo) is read, with
 #       edits, renames and deletes
@@ -48,6 +52,8 @@
 #       a new CLI device reads what it wrote
 #   E6  plaintext content injected into the encrypted database stops lsync's
 #       pull (status shows it); once it is gone, syncing resumes
+#   E8  a conflict in the encrypted database resolved by lsync with merged
+#       content: sealed on the server, resolved and readable for the CLI
 #   E7  a file whose chunk is damaged in place on the server is held: left
 #       as it was on disk, a local edit of it not pushed, other files syncing
 set -euo pipefail
@@ -642,8 +648,58 @@ else
 fi
 fi
 
+# --- S12: conflicts resolved by lsync ------------------------------------------------
+if want S12; then
+log "S12 conflicts lsync resolves are resolved for the official CLI"
+no_conflicts() { [[ "$(doc "$1" '?conflicts=true' | jfield '.get("_conflicts", [])')" == "[]" ]]; }
+cli_conflicted() { local l; l=$(cli_ls_line "$1"); [[ "${l: -1}" == "*" ]]; }
+cli_resolved() { local l; l=$(cli_ls_line "$1"); [[ -n "$l" && "${l: -1}" != "*" ]]; }
+# A vault of its own, scoped to s12/ (S7's daemon follows profile A's live,
+# which would take the CLI's edit in before lsync's own edit could branch).
+lsx() { local rc=0; LSYNC_DB=$DB LSYNC_VAULT=$W/vault-x LSYNC_STATE_DIR=$W/state-x LSYNC_CONFIG=$W/x.toml \
+        LSYNC_DEVICE_NAME=interop-x LSYNC_INCLUDE=s12 "$BIN" "$@" 2>>"$W/lsync-x.log" || rc=$?; [[ $rc == 0 || $rc == 3 ]] || return $rc; }
+mkdir -p "$W/vault-x/s12"
+# Two conflicts with a base, made as in S4: the CLI edits and syncs first,
+# lsync edits the same base and syncs after.
+for f in c d; do printf 'base %s\n' "$f" > "$W/vault-x/s12/$f.md"; done
+lsx sync >/dev/null
+cli sync >/dev/null
+for f in c d; do printf 'cli edit %s\n' "$f" | cli put "s12/$f.md" >/dev/null; done
+cli sync >/dev/null
+for f in c d; do printf 'lsync edit %s\n' "$f" > "$W/vault-x/s12/$f.md"; done
+lsx sync >/dev/null
+cli sync >/dev/null
+check "the CLI lists s12/c.md as conflicted before" cli_conflicted s12/c.md
+check "the CLI lists s12/d.md as conflicted before" cli_conflicted s12/d.md
+lsx conflicts list --json > "$W/s12-list.json"
+check "lsync conflicts list shows both, each with its base" python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+c = {x["path"]: x for x in d["conflicts"]}
+sys.exit(0 if all(c.get(p, {}).get("has_base") for p in ("s12/c.md", "s12/d.md")) else 1)' "$W/s12-list.json"
+# One reviewed plan resolves both: merged content for c.md, the local leaf for d.md.
+printf 'merged by lsync\nboth sides\n' > "$W/s12-merged.md"
+printf '{"resolutions": [{"path": "s12/c.md", "content_file": "s12-merged.md"}, {"path": "s12/d.md", "keep": "local"}]}\n' > "$W/s12-plan.json"
+lsx conflicts resolve --plan "$W/s12-plan.json" --dry-run >/dev/null
+check "the plan's dry run writes nothing (both still conflicted)" bash -c "[[ \$(curl -sS -u '$LSYNC_USER:$LSYNC_PASSWORD' '$LSYNC_URL/$DB/s12%2Fc.md?conflicts=true' | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get(\"_conflicts\", [])))') == 1 ]]"
+lsx conflicts resolve --plan "$W/s12-plan.json" >/dev/null
+check "no _conflicts left on the server (c.md)" no_conflicts s12/c.md
+check "no _conflicts left on the server (d.md)" no_conflicts s12/d.md
+cli sync >/dev/null
+check "the CLI no longer lists s12/c.md as conflicted" cli_resolved s12/c.md
+check "the CLI no longer lists s12/d.md as conflicted" cli_resolved s12/d.md
+check "the CLI's info shows no conflicting revision (c.md)" bash -c "grep -q '\"conflicts\": \"N/A\"' <<< '$(cli_info s12/c.md)'"
+check "the CLI reads the merged content (c.md)" test "$(cli_cat s12/c.md)" == "$(cat "$W/s12-merged.md")"
+check "the CLI reads the kept local leaf (d.md)" test "$(cli_cat s12/d.md)" == "lsync edit d"
+lsx sync >/dev/null
+check "lsync's folder has the merged content after its next sync" same_file "$W/vault-x/s12/c.md" "$W/s12-merged.md"
+check "no conflicts left in lsync's status" bash -c \
+  "LSYNC_DB=$DB LSYNC_VAULT=$W/vault-x LSYNC_STATE_DIR=$W/state-x LSYNC_CONFIG=$W/x.toml LSYNC_INCLUDE=s12 '$BIN' status --json 2>/dev/null | python3 -c 'import json,sys; sys.exit(1 if [p for p in json.load(sys.stdin)[\"conflicted\"] if p[\"path\"].startswith(\"s12/\")] else 0)'"
+check "the resolutions are in lsync's log" bash -c "[[ \$(grep -c '\"path\":\"s12/' '$W/state-x/conflicts.jsonl') == 2 ]]"
+fi
+
 # --- E1-E6: end-to-end encryption ------------------------------------------------
-if want E1 || want E2 || want E3 || want E4 || want E5 || want E6 || want E7; then
+if want E1 || want E2 || want E3 || want E4 || want E5 || want E6 || want E7 || want E8; then
 DBE="$DB-e2ee"
 # A throwaway, never logged.
 E2EE_PASS="interop-throwaway-$RUN"
@@ -856,6 +912,38 @@ couch -X DELETE "$LSYNC_URL/$DBE/e6%2Fleak.md?rev=$rev" >/dev/null
 lse sync >/dev/null
 st=$(LSYNC_DB=$DBE LSYNC_VAULT=$W/vault-e LSYNC_STATE_DIR=$W/state-e LSYNC_CONFIG=$W/e.toml "$BIN" status --json 2>/dev/null || true)
 check "once it is gone, the pull gets past it and the stop lifts" test "$(echo "$st" | jfield '.get("upstream_stop") is None')" == true
+fi
+
+if want E8; then
+log "E8 a conflict in the encrypted database resolved by lsync"
+mkdir -p "$W/vault-e/e8"
+printf 'base\n' > "$W/vault-e/e8/c.md"
+lse sync >/dev/null
+clie sync >/dev/null
+printf 'cli edit\n' | clie put e8/c.md >/dev/null
+clie sync >/dev/null
+printf 'lsync edit\n' > "$W/vault-e/e8/c.md"
+lse sync >/dev/null
+clie sync >/dev/null
+line=$(clie_ls_line e8/c.md)
+check "the CLI lists e8/c.md as conflicted before" test "${line: -1}" == "*"
+printf 'merged, sealed\n' > "$W/e8-merged.md"
+lse conflicts resolve e8/c.md --content-file "$W/e8-merged.md" >/dev/null
+check "no _conflicts left on the server" test "$(edoc e8/c.md '?conflicts=true' | jfield '.get("_conflicts", [])')" == "[]"
+# Only the resolved document's chunks: E6 leaves a plaintext chunk of its own behind.
+e8_sealed() {
+  local kids; kids=$(edoc e8/c.md | jfield '["children"]')
+  couch -X POST -H 'Content-Type: application/json' -d "{\"keys\": $kids}" "$LSYNC_URL/$DBE/_all_docs?include_docs=true" | python3 -c '
+import json, sys
+rows = json.load(sys.stdin)["rows"]
+ok = rows and all(r.get("doc") and r["id"].startswith("h:+") and r["doc"].get("e_") is True and r["doc"].get("data", "").startswith("%=") for r in rows)
+sys.exit(0 if ok else 1)'
+}
+check "what lsync wrote is sealed (the merged content's chunks)" e8_sealed
+clie sync >/dev/null
+line=$(clie_ls_line e8/c.md)
+check "the CLI no longer lists e8/c.md as conflicted" test -n "$line" -a "${line: -1}" != "*"
+check "the CLI reads the merged content" test "$(clie_cat e8/c.md)" == "merged, sealed"
 fi
 
 if want E7; then

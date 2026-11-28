@@ -1711,9 +1711,10 @@ impl Engine {
             disk_size: Some(disk.size),
             disk_hash: Some(hash),
             state,
-            note: written
-                .branched
-                .then(|| "local edit saved as a conflicting revision; resolve with an official client".into()),
+            note: written.branched.then(|| {
+                "local edit saved as a conflicting revision; resolve with `lsync conflicts` or an official client"
+                    .into()
+            }),
         };
         self.with_index(|ix| {
             ix.atomically(|ix| {

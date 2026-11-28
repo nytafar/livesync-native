@@ -702,6 +702,143 @@ fn is_v2_chunk(doc: &Value) -> bool {
             .is_some_and(|d| d.starts_with(livesync_crypto::HKDF_PREFIX))
 }
 
+/// The passphrase against what the database holds, read-only and in a
+/// handful of requests:
+///
+/// - the `syncinfo` document, when there is one: it decrypts, or the
+///   passphrase is wrong;
+/// - one chunk of each of the most recently changed files (what the
+///   other devices write now): these must decrypt. One that does not,
+///   beside others that do or beside a `syncinfo` or older chunk that
+///   does, is taken for damage (its file is held when it is pulled);
+///   none decrypting, or more failing than decrypting, is a wrong
+///   passphrase;
+/// - without recent V2 chunks, the first V2 chunks in key order, any one
+///   of which decrypting proves it (a damaged one does not disprove it).
+///
+/// An empty database has nothing to check.
+pub(crate) async fn verify_passphrase(couch: &Couch, cipher: &livesync_crypto::DocumentCipher) -> Result<()> {
+    use livesync_crypto::CryptoError;
+    let mut anchored = false;
+    if let DocFetch::Found(info) = couch.fetch_doc_raw(livesync_crypto::ids::SYNCINFO_ID).await? {
+        let sealed = info
+            .get("data")
+            .and_then(Value::as_str)
+            .is_some_and(|d| d.starts_with(livesync_crypto::HKDF_PREFIX));
+        if sealed {
+            match cipher.outgoing(info) {
+                Ok(_) => anchored = true,
+                Err(CryptoError::Authentication) => {
+                    return Err(Refusal::WrongPassphrase("the `syncinfo` document".into()).into())
+                }
+                Err(e) => debug!("syncinfo does not tell the passphrase ({e}); trying chunks"),
+            }
+        }
+    }
+
+    // The most recently changed files, one chunk each.
+    let mut keys: Vec<String> = Vec::new();
+    for doc in couch.recent_docs_raw(PASSPHRASE_RECENT_DOCS).await? {
+        let file = matches!(doc.get("type").and_then(Value::as_str), Some("plain" | "newnote"))
+            && doc.get("deleted").and_then(Value::as_bool) != Some(true);
+        let first = doc.get("children").and_then(Value::as_array).and_then(|c| {
+            c.iter()
+                .filter_map(Value::as_str)
+                .find(|c| livesync_crypto::ids::is_encrypted_chunk_id(c))
+        });
+        if let Some(c) = first.filter(|_| file) {
+            if !keys.iter().any(|k| k == c) {
+                keys.push(c.to_string());
+            }
+        }
+        if keys.len() >= PASSPHRASE_RECENT_FILES {
+            break;
+        }
+    }
+    let (mut ok, mut bad) = (0usize, Vec::new());
+    if !keys.is_empty() {
+        for doc in couch
+            .all_docs_by_keys_raw(&keys)
+            .await?
+            .into_iter()
+            .filter_map(|r| r.doc)
+            .filter(|d| !d.is_null())
+        {
+            if !is_v2_chunk(&doc) {
+                continue;
+            }
+            let id = doc.get("_id").and_then(Value::as_str).unwrap_or_default().to_string();
+            match cipher.outgoing(doc) {
+                Ok(_) => ok += 1,
+                Err(CryptoError::Authentication) => bad.push(id),
+                Err(e) => debug!("chunk {id} does not tell the passphrase ({e})"),
+            }
+        }
+    }
+    if !bad.is_empty() {
+        let named = || format!("encrypted chunk {} of the most recently changed files", bad.join(", "));
+        if ok < bad.len() && (bad.len() > 1 || ok > 0) {
+            return Err(Refusal::WrongPassphrase(named()).into());
+        }
+        if ok == 0 && !anchored {
+            // One recent file, and its chunk fails: damage, or the
+            // wrong passphrase. Older chunks tell.
+            anchored = verify_by_first_chunks(couch, cipher).await.is_ok();
+            if !anchored {
+                return Err(Refusal::WrongPassphrase(named()).into());
+            }
+        }
+        warn!(
+            "{} does not decrypt, but the passphrase opens the rest; taken for damage (the file is held)",
+            named()
+        );
+        return Ok(());
+    }
+    if ok > 0 || anchored {
+        return Ok(());
+    }
+    verify_by_first_chunks(couch, cipher).await
+}
+
+/// The passphrase against the first V2 chunks in key order: any one that
+/// decrypts proves it (one damaged chunk does not make it wrong).
+async fn verify_by_first_chunks(couch: &Couch, cipher: &livesync_crypto::DocumentCipher) -> Result<()> {
+    use livesync_crypto::CryptoError;
+    let rows = couch
+        .all_docs_page_raw(
+            Some(ENCRYPTED_CHUNKS.0),
+            Some(ENCRYPTED_CHUNKS.1),
+            PASSPHRASE_PROBE_PAGE,
+            true,
+        )
+        .await?;
+    let mut tried = Vec::new();
+    let mut seen = 0usize;
+    for doc in rows.into_iter().filter_map(|r| r.doc).filter(|d| !d.is_null()) {
+        seen += 1;
+        if !is_v2_chunk(&doc) {
+            continue;
+        }
+        let id = doc.get("_id").and_then(Value::as_str).unwrap_or_default().to_string();
+        match cipher.outgoing(doc) {
+            Ok(_) => return Ok(()),
+            Err(CryptoError::Authentication) => tried.push(id),
+            Err(e) => debug!("chunk {id} does not tell the passphrase ({e})"),
+        }
+        if tried.len() >= PASSPHRASE_PROBES {
+            break;
+        }
+    }
+    match (seen, tried.is_empty()) {
+        (0, _) => Ok(()),
+        (_, false) => Err(Refusal::WrongPassphrase(format!("encrypted chunk {}", tried.join(", "))).into()),
+        (n, true) => Err(Refusal::UnverifiablePassphrase(format!(
+            "none of the first {n} encrypted chunks is V2 ciphertext (\"%=\"), the only kind lsync reads"
+        ))
+        .into()),
+    }
+}
+
 pub(crate) struct Inner {
     pub(crate) couch: Couch,
     pub(crate) cfg: EngineConfig,
@@ -832,7 +969,7 @@ fn random_node_id() -> String {
 
 pub(crate) fn conflict_note(doc: &FileDoc) -> String {
     format!(
-        "{} conflicting revision(s); resolve with an official client",
+        "{} conflicting revision(s); resolve with `lsync conflicts` or an official client",
         doc.conflicts.len()
     )
 }
@@ -1645,7 +1782,7 @@ impl Engine {
             key,
             self.inner.cfg.accept_unencrypted_content,
         ));
-        self.verify_passphrase(&cipher).await?;
+        verify_passphrase(couch, &cipher).await?;
         let ids = livesync_model::chunk::ChunkIdScheme::Encrypted(
             livesync_model::chunk::PassphraseHash::from_passphrase(pass.expose()),
         );
@@ -1654,146 +1791,6 @@ impl Engine {
         *session = Some(CryptoSession { salt, cipher });
         info!("end-to-end encryption: the passphrase opens the remote database");
         Ok(params)
-    }
-
-    /// The passphrase against what the database holds, read-only and in a
-    /// handful of requests:
-    ///
-    /// - the `syncinfo` document, when there is one: it decrypts, or the
-    ///   passphrase is wrong;
-    /// - one chunk of each of the most recently changed files (what the
-    ///   other devices write now): these must decrypt. One that does not,
-    ///   beside others that do or beside a `syncinfo` or older chunk that
-    ///   does, is taken for damage (its file is held when it is pulled);
-    ///   none decrypting, or more failing than decrypting, is a wrong
-    ///   passphrase;
-    /// - without recent V2 chunks, the first V2 chunks in key order, any one
-    ///   of which decrypting proves it (a damaged one does not disprove it).
-    ///
-    /// An empty database has nothing to check.
-    async fn verify_passphrase(&self, cipher: &livesync_crypto::DocumentCipher) -> Result<()> {
-        use livesync_crypto::CryptoError;
-        let couch = &self.inner.couch;
-        let mut anchored = false;
-        if let DocFetch::Found(info) = couch.fetch_doc_raw(livesync_crypto::ids::SYNCINFO_ID).await? {
-            let sealed = info
-                .get("data")
-                .and_then(Value::as_str)
-                .is_some_and(|d| d.starts_with(livesync_crypto::HKDF_PREFIX));
-            if sealed {
-                match cipher.outgoing(info) {
-                    Ok(_) => anchored = true,
-                    Err(CryptoError::Authentication) => {
-                        return Err(Refusal::WrongPassphrase("the `syncinfo` document".into()).into())
-                    }
-                    Err(e) => debug!("syncinfo does not tell the passphrase ({e}); trying chunks"),
-                }
-            }
-        }
-
-        // The most recently changed files, one chunk each.
-        let mut keys: Vec<String> = Vec::new();
-        for doc in couch.recent_docs_raw(PASSPHRASE_RECENT_DOCS).await? {
-            let file = matches!(doc.get("type").and_then(Value::as_str), Some("plain" | "newnote"))
-                && doc.get("deleted").and_then(Value::as_bool) != Some(true);
-            let first = doc.get("children").and_then(Value::as_array).and_then(|c| {
-                c.iter()
-                    .filter_map(Value::as_str)
-                    .find(|c| livesync_crypto::ids::is_encrypted_chunk_id(c))
-            });
-            if let Some(c) = first.filter(|_| file) {
-                if !keys.iter().any(|k| k == c) {
-                    keys.push(c.to_string());
-                }
-            }
-            if keys.len() >= PASSPHRASE_RECENT_FILES {
-                break;
-            }
-        }
-        let (mut ok, mut bad) = (0usize, Vec::new());
-        if !keys.is_empty() {
-            for doc in couch
-                .all_docs_by_keys_raw(&keys)
-                .await?
-                .into_iter()
-                .filter_map(|r| r.doc)
-                .filter(|d| !d.is_null())
-            {
-                if !is_v2_chunk(&doc) {
-                    continue;
-                }
-                let id = doc.get("_id").and_then(Value::as_str).unwrap_or_default().to_string();
-                match cipher.outgoing(doc) {
-                    Ok(_) => ok += 1,
-                    Err(CryptoError::Authentication) => bad.push(id),
-                    Err(e) => debug!("chunk {id} does not tell the passphrase ({e})"),
-                }
-            }
-        }
-        if !bad.is_empty() {
-            let named = || format!("encrypted chunk {} of the most recently changed files", bad.join(", "));
-            if ok < bad.len() && (bad.len() > 1 || ok > 0) {
-                return Err(Refusal::WrongPassphrase(named()).into());
-            }
-            if ok == 0 && !anchored {
-                // One recent file, and its chunk fails: damage, or the
-                // wrong passphrase. Older chunks tell.
-                anchored = self.verify_by_first_chunks(cipher).await.is_ok();
-                if !anchored {
-                    return Err(Refusal::WrongPassphrase(named()).into());
-                }
-            }
-            warn!(
-                "{} does not decrypt, but the passphrase opens the rest; taken for damage (the file is held)",
-                named()
-            );
-            return Ok(());
-        }
-        if ok > 0 || anchored {
-            return Ok(());
-        }
-        self.verify_by_first_chunks(cipher).await
-    }
-
-    /// The passphrase against the first V2 chunks in key order: any one that
-    /// decrypts proves it (one damaged chunk does not make it wrong).
-    async fn verify_by_first_chunks(&self, cipher: &livesync_crypto::DocumentCipher) -> Result<()> {
-        use livesync_crypto::CryptoError;
-        let rows = self
-            .inner
-            .couch
-            .all_docs_page_raw(
-                Some(ENCRYPTED_CHUNKS.0),
-                Some(ENCRYPTED_CHUNKS.1),
-                PASSPHRASE_PROBE_PAGE,
-                true,
-            )
-            .await?;
-        let mut tried = Vec::new();
-        let mut seen = 0usize;
-        for doc in rows.into_iter().filter_map(|r| r.doc).filter(|d| !d.is_null()) {
-            seen += 1;
-            if !is_v2_chunk(&doc) {
-                continue;
-            }
-            let id = doc.get("_id").and_then(Value::as_str).unwrap_or_default().to_string();
-            match cipher.outgoing(doc) {
-                Ok(_) => return Ok(()),
-                Err(CryptoError::Authentication) => tried.push(id),
-                Err(e) => debug!("chunk {id} does not tell the passphrase ({e})"),
-            }
-            if tried.len() >= PASSPHRASE_PROBES {
-                break;
-            }
-        }
-        match (seen, tried.is_empty()) {
-            (0, _) => Ok(()),
-            (_, false) => Err(Refusal::WrongPassphrase(format!("encrypted chunk {}", tried.join(", "))).into()),
-            (n, true) => Err(Refusal::UnverifiablePassphrase(format!(
-                "none of the first {n} encrypted chunks is V2 ciphertext (\"%=\"), the only kind lsync reads"
-            ))
-            .into()),
-        }
     }
 
     /// Write the sync parameters with a new PBKDF2 salt (upstream's
@@ -2533,7 +2530,7 @@ impl Engine {
         let ours_is_leaf = b.base_rev.as_ref().is_some_and(|r| f.conflicts.contains(r));
         let note = if ours_is_leaf {
             format!(
-                "deleted on another device; this device's version is kept as a conflicting revision ({} in conflict); resolve with an official client",
+                "deleted on another device; this device's version is kept as a conflicting revision ({} in conflict); resolve with `lsync conflicts` or an official client",
                 f.conflicts.len()
             )
         } else {
