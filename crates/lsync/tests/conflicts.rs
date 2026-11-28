@@ -1,10 +1,13 @@
 //! `lsync conflicts` through the binary, against the mock CouchDB: identical
 //! roots (text and binary, chunked differently), keep by revision without a
 //! base, merged content from a file, a winner that already holds the kept
-//! content, more than two leaves, a plan, undo, dry runs that write nothing,
-//! an end-to-end encrypted database, a vault lsync does not run (its folder
-//! never touched), and a vault the service runs (it takes the result from
-//! the changes feed).
+//! content, more than two leaves, a plan, undo (of every side a resolution
+//! discarded, after compaction, and from records of the first log format),
+//! unreadable leaves never kept, IDs that keep the path's case, a winner
+//! write whose answer is lost, dry runs that write nothing, an end-to-end
+//! encrypted database, a vault lsync does not run (its folder never
+//! touched), and a vault the service runs (it takes the result from the
+//! changes feed).
 
 #[path = "../../livesync-engine/tests/common/mod.rs"]
 mod common;
@@ -340,8 +343,44 @@ fn undo_brings_back_the_removed_side() {
     let last = m.log().last().unwrap().clone();
     assert_eq!(last["how"], "undo");
     assert_eq!(last["kept_rev"], l.as_str());
-    // A resolution that removed nothing has nothing to bring back.
-    m.exits(1, &["conflicts", "undo", "2"]);
+    // The undo overwrote the winner it found, so it is undone in turn.
+    let out = m.exits(0, &["conflicts", "undo", "2"]);
+    assert!(
+        out.contains(&format!("brought back the winner {w} that resolution 2 overwrote")),
+        "{out}"
+    );
+    assert_eq!(
+        mock.content(&id(PATH)).unwrap(),
+        b"winner text
+"
+    );
+    // Identical leaves lose no content: nothing to bring back.
+    mock.put_root(
+        text(
+            &mock,
+            "same.md",
+            &["same
+"],
+            1_000,
+        ),
+        "aaaa",
+    );
+    mock.put_root(
+        text(
+            &mock,
+            "same.md",
+            &[
+                "sa", "me
+",
+            ],
+            2_000,
+        ),
+        "bbbb",
+    );
+    m.exits(0, &["conflicts", "resolve", "--auto", "same.md"]);
+    let out = m.run(&["conflicts", "undo", "4"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("lost no content"));
 }
 
 #[test]
@@ -698,6 +737,13 @@ fn an_encrypted_database_is_resolved_through_its_passphrase() {
     m.exits(0, &["conflicts", "resolve", "c.md", "--keep", &lc]);
     assert_eq!(mock.content(&id("c.md")).unwrap(), b"kept\n");
     assert_eq!(live_leaves(&mock, &id("c.md")).len(), 1);
+    // Undo after compaction: the overwritten winner from the log's saved
+    // body, its chunks decrypted with the passphrase.
+    mock.compact();
+    let n = m.log().last().unwrap()["id"].as_u64().unwrap().to_string();
+    let u = m.json(0, &["conflicts", "undo", &n, "--json"]);
+    assert_eq!(u["source"], "log", "{u}");
+    assert_eq!(mock.content(&id("c.md")).unwrap(), b"winner\n");
     assert!(mock.take_violations().is_empty());
 }
 
@@ -734,4 +780,262 @@ fn a_vault_the_service_runs_takes_the_result_from_the_feed() {
     assert_eq!(m.log().len(), 1);
     let _ = child.kill();
     let _ = child.wait();
+}
+
+fn content_file(m: &Machine, name: &str, text: &str) -> String {
+    let f = m.root.join(name);
+    std::fs::write(&f, text).unwrap();
+    f.to_str().unwrap().to_string()
+}
+
+#[test]
+fn undo_after_keep_of_a_loser_brings_back_the_overwritten_winner() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    let m = Machine::new(&mock, "");
+    let w = mock.put_root(text(&mock, PATH, &["winner text\n"], 2_000), "ffff");
+    let l = mock.put_root(text(&mock, PATH, &["loser text\n"], 1_000), "1111");
+    let out = m.exits(0, &["conflicts", "resolve", PATH, "--keep", &l]);
+    // The kept leaf's content went on the winner, and its leaf went: said
+    // apart, not as "kept" and "removed" of the same revision.
+    assert!(
+        out.contains(&format!("the content of {l} stored on the winner as new revision 2-")),
+        "{out}"
+    );
+    assert!(out.contains(&format!("the leaf {l} removed")), "{out}");
+    assert!(!out.contains("kept (stored"), "{out}");
+    assert_eq!(mock.content(&id(PATH)).unwrap(), b"loser text\n");
+
+    let rec = &m.log()[0];
+    let sides = rec["sides"].as_array().unwrap();
+    assert_eq!(sides.len(), 2, "{rec}");
+    assert_eq!(sides[0]["rev"], w.as_str());
+    assert_eq!(sides[0]["role"], "winner");
+    assert_eq!(sides[0]["hash"], livesync_engine::vaultfs::hash_bytes(b"winner text\n"));
+    assert!(sides[0]["body"]["children"].is_array(), "{rec}");
+    assert_eq!(sides[1]["rev"], l.as_str());
+    assert_eq!(sides[1]["role"], "loser");
+    assert!(sides[1]["tombstone_rev"].as_str().unwrap().starts_with("2-"), "{rec}");
+
+    // The removed leaf's content is what was kept: nothing to bring back.
+    let out = m.run(&["conflicts", "undo", "1", "--rev", &l]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("is what resolution 1 kept"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let d = m.json(0, &["conflicts", "undo", "1", "--dry-run", "--json"]);
+    assert_eq!(d["brings_back"], w.as_str(), "{d}");
+    assert_eq!(d["side"], "winner");
+    let u = m.json(0, &["conflicts", "undo", "1", "--json"]);
+    assert_eq!(u["brought_back"], w.as_str(), "{u}");
+    assert_eq!(u["side"], "winner");
+    assert_eq!(u["source"], "server");
+    assert_eq!(mock.content(&id(PATH)).unwrap(), b"winner text\n");
+    // The undo is undoable in turn: it overwrote the winner it found.
+    let undo_rec = m.log().last().unwrap().clone();
+    assert_eq!(undo_rec["undoes"], 1);
+    assert_eq!(undo_rec["sides"][0]["role"], "winner");
+    m.exits(0, &["conflicts", "undo", "2"]);
+    assert_eq!(mock.content(&id(PATH)).unwrap(), b"loser text\n");
+}
+
+#[test]
+fn undo_after_content_file_brings_back_the_overwritten_winner_or_the_loser() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    let m = Machine::new(&mock, "");
+    let base = mock.put(text(&mock, PATH, &["one\ntwo\nthree\n"], 1_000));
+    let w = mock.put_branch_with(text(&mock, PATH, &["one\nTWO\nthree\n"], 3_000), &base, "ffff");
+    let l = mock.put_branch_with(text(&mock, PATH, &["one\n2\nthree\n"], 2_000), &base, "1111");
+    let merged = content_file(&m, "merged.md", "one\nTWO (2)\nthree\n");
+    m.exits(0, &["conflicts", "resolve", PATH, "--content-file", &merged]);
+    // Two sides lost content: undo asks which, naming both.
+    let out = m.run(&["conflicts", "undo", "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("the winner {w} that resolution 1 overwrote"))
+            && err.contains(&format!("the leaf {l} that resolution 1 removed")),
+        "{err}"
+    );
+    let u = m.json(0, &["conflicts", "undo", "1", "--rev", &w[..6], "--json"]);
+    assert_eq!(u["side"], "winner", "{u}");
+    assert_eq!(mock.content(&id(PATH)).unwrap(), b"one\nTWO\nthree\n");
+    let out = m.exits(0, &["conflicts", "undo", "1", "--rev", &l]);
+    assert!(out.contains(&format!("brought back the leaf {l}")), "{out}");
+    assert_eq!(mock.content(&id(PATH)).unwrap(), b"one\n2\nthree\n");
+}
+
+#[test]
+fn undo_works_after_compaction() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    let m = Machine::new(&mock, "");
+    // The overwritten winner: after compaction only the log's saved body
+    // tells its chunks.
+    let w = mock.put_root(text(&mock, PATH, &["winner ", "text\n"], 2_000), "ffff");
+    let l = mock.put_root(text(&mock, PATH, &["loser text\n"], 1_000), "1111");
+    m.exits(0, &["conflicts", "resolve", PATH, "--keep", &l]);
+    mock.compact();
+    assert!(mock.state.lock().unwrap().trees[&id(PATH)].revs[&w].body.is_none());
+    let u = m.json(0, &["conflicts", "undo", "1", "--json"]);
+    assert_eq!(u["brought_back"], w.as_str(), "{u}");
+    assert_eq!(u["source"], "log");
+    assert_eq!(mock.content(&id(PATH)).unwrap(), b"winner text\n");
+
+    // A removed leaf: its own body is compacted away, its tombstone's is not.
+    let p = "b.md";
+    let bw = mock.put_root(text(&mock, p, &["keep\n"], 2_000), "ffff");
+    let bl = mock.put_root(text(&mock, p, &["removed\n"], 1_000), "1111");
+    m.exits(0, &["conflicts", "resolve", p, "--keep", &bw]);
+    let n = m.log().last().unwrap()["id"].as_u64().unwrap().to_string();
+    mock.compact();
+    assert!(mock.state.lock().unwrap().trees[&id(p)].revs[&bl].body.is_none());
+    let u = m.json(0, &["conflicts", "undo", &n, "--json"]);
+    assert_eq!(u["brought_back"], bl.as_str(), "{u}");
+    assert_eq!(u["side"], "loser");
+    assert_eq!(u["source"], "tombstone");
+    assert_eq!(mock.content(&id(p)).unwrap(), b"removed\n");
+}
+
+#[test]
+fn records_from_before_the_format_change_still_undo() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    let m = Machine::new(&mock, "");
+    let w = mock.put_root(text(&mock, PATH, &["winner text\n"], 2_000), "ffff");
+    let l = mock.put_root(text(&mock, PATH, &["loser text\n"], 1_000), "1111");
+    m.exits(0, &["conflicts", "resolve", PATH, "--keep", &l]);
+    // Rewrite the record as the first version of the log wrote it.
+    let mut rec = m.log()[0].clone();
+    let o = rec.as_object_mut().unwrap();
+    o.remove("sides");
+    o.remove("error");
+    let log = m.state().join("conflicts.jsonl");
+    std::fs::write(&log, format!("{rec}\n")).unwrap();
+    assert!(m.exits(0, &["conflicts", "history"]).contains(PATH));
+    let h = m.json(0, &["conflicts", "history", "--json"]);
+    assert_eq!(h["resolutions"][0]["sides"], json!([]), "{h}");
+    // The winner it overwrote is found by winner_rev, and read from the server.
+    let u = m.json(0, &["conflicts", "undo", "1", "--json"]);
+    assert_eq!(u["brought_back"], w.as_str(), "{u}");
+    assert_eq!(u["source"], "server");
+    assert_eq!(mock.content(&id(PATH)).unwrap(), b"winner text\n");
+    // The removed leaf, whose content was kept, is not offered.
+    assert_eq!(m.run(&["conflicts", "undo", "1", "--rev", &l]).status.code(), Some(1));
+}
+
+#[test]
+fn keeping_an_unreadable_leaf_is_refused() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    let m = Machine::new(&mock, "");
+    // The loser names a chunk the server does not have.
+    let mut broken = text(&mock, PATH, &["readable\n"], 1_000);
+    broken["children"] = json!(["h:missing-chunk"]);
+    broken["size"] = json!(9);
+    let w = mock.put_root(text(&mock, PATH, &["winner\n"], 2_000), "ffff");
+    let l = mock.put_root(broken, "1111");
+    mock.clear_requests();
+    let r = m.json(3, &["conflicts", "resolve", PATH, "--keep", &l, "--json"]);
+    let res = &r["results"][0];
+    assert_eq!(res["status"], "refused", "{r}");
+    assert!(res["detail"].as_str().unwrap().contains("cannot be read"), "{r}");
+    assert_eq!(mock.writes(), vec![], "a refused keep wrote");
+    assert_eq!(live_leaves(&mock, &id(PATH)).len(), 2);
+
+    // An unreadable winner is not kept either (its readable loser would go).
+    let p = "b.md";
+    let mut broken = text(&mock, p, &["x\n"], 2_000);
+    broken["children"] = json!(["h:missing-too"]);
+    let bw = mock.put_root(broken, "ffff");
+    mock.put_root(text(&mock, p, &["readable loser\n"], 1_000), "1111");
+    let r = m.json(3, &["conflicts", "resolve", p, "--keep", &bw, "--json"]);
+    assert_eq!(r["results"][0]["status"], "refused", "{r}");
+    // The same from a plan.
+    let plan = m.root.join("plan.json");
+    std::fs::write(
+        &plan,
+        json!({"resolutions": [{"path": PATH, "keep": l}, {"path": p, "keep": bw}]}).to_string(),
+    )
+    .unwrap();
+    let r = m.json(3, &["conflicts", "resolve", "--plan", plan.to_str().unwrap(), "--json"]);
+    assert_eq!(r["results"][0]["status"], "refused", "{r}");
+    assert_eq!(r["results"][1]["status"], "refused", "{r}");
+    assert_eq!(mock.writes(), vec![], "a refused keep wrote");
+    assert_eq!(live_leaves(&mock, &id(p)).len(), 2);
+    // A readable choice still removes the unreadable leaf (a deliberate
+    // choice; the log keeps its body for undo).
+    m.exits(0, &["conflicts", "resolve", PATH, "--keep", &w]);
+    assert_eq!(live_leaves(&mock, &id(PATH)), vec![w]);
+}
+
+#[test]
+fn auto_resolves_a_document_whose_id_keeps_the_path_case() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    let m = Machine::new(&mock, "");
+    // Written before IDs were lower-cased: its ID is not path_to_id(path).
+    let p = "Notes/Legacy.md";
+    let mut a = text(&mock, p, &["same\n"], 1_000);
+    let mut b = text(&mock, p, &["sa", "me\n"], 2_000);
+    a["_id"] = json!(p);
+    b["_id"] = json!(p);
+    mock.put_root(a, "aaaa");
+    let wb = mock.put_root(b, "bbbb");
+    assert_ne!(id(p), p);
+    let r = m.json(0, &["conflicts", "resolve", "--auto", "--json"]);
+    assert_eq!(r["results"][0]["status"], "resolved", "{r}");
+    assert_eq!(r["results"][0]["id"], p);
+    assert_eq!(live_leaves(&mock, p), vec![wb]);
+
+    // By path too.
+    let q = "Notes/Other.md";
+    let mut a = text(&mock, q, &["x\n"], 1_000);
+    let mut b = text(&mock, q, &["x\n"], 2_000);
+    a["_id"] = json!(q);
+    b["_id"] = json!(q);
+    mock.put_root(a, "aaaa");
+    mock.put_root(b, "bbbb");
+    let r = m.json(0, &["conflicts", "resolve", "--auto", q, "--json"]);
+    assert_eq!(r["results"][0]["status"], "resolved", "{r}");
+    assert_eq!(live_leaves(&mock, q).len(), 1);
+}
+
+#[test]
+fn a_winner_write_without_an_answer_is_logged_and_undoable() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    let m = Machine::new(&mock, "");
+    let w = mock.put_root(text(&mock, PATH, &["winner text\n"], 2_000), "ffff");
+    let l = mock.put_root(text(&mock, PATH, &["loser text\n"], 1_000), "1111");
+    // The server stores the write and the answer is lost.
+    mock.state.lock().unwrap().lose_next_put_response = true;
+    let r = m.json(3, &["conflicts", "resolve", PATH, "--keep", &l, "--json"]);
+    let res = &r["results"][0];
+    assert_eq!(res["status"], "failed", "{r}");
+    assert!(res["detail"].as_str().unwrap().contains("may have stored it"), "{r}");
+    assert_eq!(res["log_id"], 1);
+    // No leaf was removed: the loser is still live beside the new winner.
+    assert_eq!(live_leaves(&mock, &id(PATH)).len(), 2);
+    let rec = &m.log()[0];
+    assert!(rec["error"].as_str().unwrap().contains(&w), "{rec}");
+    assert_eq!(rec["removed_revs"], json!([]));
+    assert_eq!(rec["sides"][0]["rev"], w.as_str());
+    assert!(m.exits(0, &["conflicts", "history"]).contains("may have stored it"));
+}
+
+#[test]
+fn dry_run_notes_say_nothing_was_written() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    let m = Machine::new(&mock, "enabled = false\n");
+    mock.put_root(text(&mock, PATH, &["same\n"], 1_000), "aaaa");
+    mock.put_root(text(&mock, PATH, &["same\n"], 2_000), "bbbb");
+    let r = m.json(0, &["conflicts", "resolve", "--auto", "--dry-run", "--json"]);
+    assert_eq!(r["note"], "dry run: nothing was written", "{r}");
+    let out = m.exits(0, &["conflicts", "resolve", "--auto", "--dry-run"]);
+    assert!(!out.contains("server was changed"), "{out}");
 }

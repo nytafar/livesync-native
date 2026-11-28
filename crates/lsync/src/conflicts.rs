@@ -54,12 +54,14 @@ pub enum ConflictsCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Bring back a leaf a recorded resolution removed, as the current
-    /// content (the document must not be in conflict again)
+    /// Bring back a side a recorded resolution discarded (a removed leaf, or
+    /// the winner whose content it overwrote) as the current content (the
+    /// document must not be in conflict again)
     Undo {
         /// The resolution's id (see `lsync conflicts history`)
         id: u64,
-        /// The removed leaf to bring back, where the resolution removed several
+        /// The side to bring back (its revision, or a unique prefix), where
+        /// the resolution discarded more than one
         #[arg(long, value_name = "REV")]
         rev: Option<String>,
         /// Say what would be done; write nothing
@@ -134,15 +136,15 @@ impl Ctx {
     }
 }
 
-fn open(rt: &tokio::runtime::Runtime, sel: &Selected, cfg: &FileConfig, dirs: &Dirs) -> Result<Ctx> {
-    let r = config::resolve(sel, cfg, dirs, true)?;
-    // Whether the service runs the vault: only for what this command says
-    // and which state folder it uses. A service that cannot be asked
-    // changes nothing here: the folder is never written either way.
-    let served = match route::connect(&[method::STATUS]) {
+/// Whether the service runs the vault, as its name there and its state
+/// folder: only for what this command says and which state folder (log,
+/// index) it uses. A service that cannot be asked changes nothing here: the
+/// folder is never written either way.
+fn served(r: &config::Resolved) -> Option<(String, Option<PathBuf>)> {
+    match route::connect(&[method::STATUS]) {
         Ok(Some(mut c)) => match route::status_of(&mut c, None) {
             Ok(st) => {
-                route::find(&st, &r).map(|v| (v.name.clone(), v.settings.as_ref().map(|s| PathBuf::from(&s.state_dir))))
+                route::find(&st, r).map(|v| (v.name.clone(), v.settings.as_ref().map(|s| PathBuf::from(&s.state_dir))))
             }
             Err(e) => {
                 tracing::warn!("cannot ask the lsync service which vaults it runs ({e:#})");
@@ -154,11 +156,22 @@ fn open(rt: &tokio::runtime::Runtime, sel: &Selected, cfg: &FileConfig, dirs: &D
             tracing::warn!("cannot ask the lsync service which vaults it runs ({e:#})");
             None
         }
-    };
-    let state_dir = served
+    }
+}
+
+/// The state folder of the vault: the service's for a vault it runs, else
+/// the configured one.
+fn state_dir_of(r: &config::Resolved, served: &Option<(String, Option<PathBuf>)>) -> PathBuf {
+    served
         .as_ref()
         .and_then(|(_, s)| s.clone())
-        .unwrap_or_else(|| r.state_dir.clone());
+        .unwrap_or_else(|| r.state_dir.clone())
+}
+
+fn open(rt: &tokio::runtime::Runtime, sel: &Selected, cfg: &FileConfig, dirs: &Dirs) -> Result<Ctx> {
+    let r = config::resolve(sel, cfg, dirs, true)?;
+    let served = served(&r);
+    let state_dir = state_dir_of(&r, &served);
     let couch = Couch::new(&r.remote)?;
     let label = couch.label().to_string();
     let index_path = state_dir.join("index.sqlite");
@@ -210,9 +223,10 @@ impl std::error::Error for Refused {}
 
 pub fn run(sel: &Selected, cfg: &FileConfig, dirs: &Dirs, cmd: ConflictsCmd) -> Result<u8> {
     if let ConflictsCmd::History { json } = &cmd {
-        // The log only: no server needed.
+        // The log only: no server needed. It is where resolve and undo
+        // write it: the service's state folder for a vault the service runs.
         let r = config::resolve(sel, cfg, dirs, false)?;
-        return history(&Log::new(&r.state_dir), *json);
+        return history(&Log::new(&state_dir_of(&r, &served(&r))), *json);
     }
     if let ConflictsCmd::Resolve(a) = &cmd {
         check_args(a)?;
@@ -549,6 +563,10 @@ impl How {
 #[derive(Debug, Clone)]
 struct Item {
     path: String,
+    /// The document ID, where it is known (from the list of conflicted
+    /// documents): read by it, not by an ID derived from the path, which a
+    /// document written before IDs were lower-cased does not have.
+    id: Option<String>,
     how: How,
     /// The live leaves the plan was made against: anything else now is a
     /// change, and the item is skipped.
@@ -634,6 +652,7 @@ fn read_plan(path: &Path, vault: &str) -> Result<Vec<Item>> {
         };
         out.push(Item {
             path: clean_path(&p.path),
+            id: None,
             how,
             leaves: p.leaves,
         });
@@ -707,6 +726,7 @@ async fn resolve(ctx: &Ctx, a: ResolveArgs) -> Result<u8> {
     } else if let Some(k) = &a.keep {
         vec![Item {
             path: clean_path(&a.paths[0]),
+            id: None,
             how: How::Keep(k.clone()),
             leaves: None,
         }]
@@ -714,6 +734,7 @@ async fn resolve(ctx: &Ctx, a: ResolveArgs) -> Result<u8> {
         let bytes = std::fs::read(f).with_context(|| format!("reading {}", f.display()))?;
         vec![Item {
             path: clean_path(&a.paths[0]),
+            id: None,
             how: How::Content {
                 bytes,
                 from: f.display().to_string(),
@@ -725,8 +746,9 @@ async fn resolve(ctx: &Ctx, a: ResolveArgs) -> Result<u8> {
             .conflicted(&ctx.scope)
             .await?
             .into_iter()
-            .map(|(_, path)| Item {
+            .map(|(id, path)| Item {
                 path,
+                id: Some(id),
                 how: How::Auto,
                 leaves: None,
             })
@@ -736,6 +758,7 @@ async fn resolve(ctx: &Ctx, a: ResolveArgs) -> Result<u8> {
             .iter()
             .map(|p| Item {
                 path: clean_path(p),
+                id: None,
                 how: How::Auto,
                 leaves: None,
             })
@@ -791,6 +814,9 @@ async fn resolve(ctx: &Ctx, a: ResolveArgs) -> Result<u8> {
         results.push(r);
     }
     let unresolved = results.iter().filter(|r| !r.ok()).count();
+    // Whether anything was (or may have been) written: every such item has
+    // a log record.
+    let changed = results.iter().any(|r| r.log_id.is_some());
     if a.json {
         let mut v = ctx.header();
         v["dry_run"] = json!(a.dry_run);
@@ -800,11 +826,17 @@ async fn resolve(ctx: &Ctx, a: ResolveArgs) -> Result<u8> {
             "unresolved": unresolved,
         });
         v["results"] = serde_json::to_value(&results)?;
-        v["note"] = json!(ctx.runs_here());
+        v["note"] = json!(if a.dry_run {
+            "dry run: nothing was written"
+        } else if changed {
+            ctx.runs_here()
+        } else {
+            "nothing was written"
+        });
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else if a.dry_run {
         println!("dry run: nothing was written");
-    } else if results.iter().any(|r| r.written_rev.is_some() || !r.removed.is_empty()) {
+    } else if changed {
         println!("{}", ctx.runs_here());
     }
     Ok(if unresolved == 0 { 0 } else { EXIT_UNRESOLVED })
@@ -813,18 +845,46 @@ async fn resolve(ctx: &Ctx, a: ResolveArgs) -> Result<u8> {
 fn print_result(r: &ItemResult, dry_run: bool) {
     let what = match r.status {
         "resolved" | "would_resolve" => {
+            let stored = if dry_run { "would be stored" } else { "stored" };
+            let as_rev = r
+                .written_rev
+                .as_deref()
+                .map_or("a new revision".to_string(), |w| format!("new revision {w}"));
+            let kept_leaf = r.kept_rev.as_deref().filter(|_| r.keep == Some("leaf"));
             let kept = match r.keep {
-                Some("content") => "new content stored on the winner".to_string(),
-                Some("leaf") => format!("{} kept (stored on the winner)", r.kept_rev.as_deref().unwrap_or("?")),
-                _ => format!("{} kept", r.kept_rev.as_deref().unwrap_or("the winner")),
+                Some("content") => format!("new content {stored} on the winner as {as_rev}"),
+                Some("leaf") => format!(
+                    "the content of {} {stored} on the winner as {as_rev}",
+                    kept_leaf.unwrap_or("?")
+                ),
+                _ => format!("the winner {} kept", r.kept_rev.as_deref().unwrap_or("?")),
             };
+            // The kept leaf's own leaf goes too: say so apart from the others.
+            let mut gone = Vec::new();
+            if let Some(k) = kept_leaf.filter(|k| r.removed.iter().any(|x| x == k)) {
+                gone.push(format!(
+                    "the leaf {k} {}",
+                    if dry_run { "would be removed" } else { "removed" }
+                ));
+            }
+            let others: Vec<&str> = r
+                .removed
+                .iter()
+                .map(String::as_str)
+                .filter(|x| Some(*x) != kept_leaf)
+                .collect();
+            if !others.is_empty() {
+                gone.push(format!(
+                    "{} {}",
+                    if dry_run { "would remove" } else { "removed" },
+                    others.join(", ")
+                ));
+            }
             format!(
-                "{}{} ({}): {kept}; {} {}",
+                "{}resolved ({}): {kept}; {}",
                 if dry_run { "would be " } else { "" },
-                "resolved",
                 r.rule.as_deref().unwrap_or(r.how),
-                if dry_run { "would remove" } else { "removed" },
-                r.removed.join(", ")
+                gone.join("; ")
             )
         }
         "open" => {
@@ -884,7 +944,7 @@ fn keep_target(ctx: &Ctx, c: &Conflict, k: &str) -> std::result::Result<String, 
         }
         Ok(rev)
     };
-    match k {
+    let rev = match k {
         "local" => local(),
         "remote" => {
             let l = local()?;
@@ -900,7 +960,16 @@ fn keep_target(ctx: &Ctx, c: &Conflict, k: &str) -> std::result::Result<String, 
             }
         }
         rev => c.find_rev(rev).map(|l| l.rev.clone()),
+    }?;
+    // Keeping a leaf whose content cannot be read would put a body with
+    // missing or undecryptable chunks on the winner (or keep such a winner)
+    // and delete the leaves that can be read.
+    if let Some(Err(why)) = c.leaf(&rev).map(|l| &l.content) {
+        return Err(format!(
+            "{rev} cannot be read ({why}): keeping it would store content that cannot be read and remove the leaves that can. Keep a readable leaf, or give the content with --content-file"
+        ));
     }
+    Ok(rev)
 }
 
 async fn resolve_one(
@@ -911,7 +980,11 @@ async fn resolve_one(
     log: &Log,
 ) -> Result<ItemResult> {
     let mut out = ItemResult::new(&item.path, &item.how);
-    let c = match ctx.remote.read_path(&item.path, ctx.index.as_ref()).await? {
+    let read = match &item.id {
+        Some(id) => ctx.remote.read(id, ctx.index.as_ref()).await?,
+        None => ctx.remote.read_path(&item.path, ctx.index.as_ref()).await?,
+    };
+    let c = match read {
         Some(c) => c,
         None => {
             out.status = "not_conflicted";
@@ -1001,6 +1074,7 @@ async fn resolve_one(
         return Ok(out);
     }
     let applied: Applied = ctx.remote.apply(&c, &res).await?;
+    let wrote = applied.written_rev.is_some() || applied.write_error.is_some();
     out.written_rev = applied.written_rev.clone();
     out.removed = applied.removed.clone();
     out.not_removed = applied
@@ -1019,10 +1093,23 @@ async fn resolve_one(
         out.detail = Some(why.clone());
         return Ok(out);
     }
-    if applied.written_rev.is_some() || !applied.removed.is_empty() {
+    if wrote || !applied.removed.is_empty() {
         let mut removed_hashes = BTreeMap::new();
         for r in &applied.removed {
             removed_hashes.insert(r.clone(), c.leaf(r).and_then(Leaf::hash));
+        }
+        // Every side this resolution overwrote or removed (or tried to),
+        // with what it takes to bring it back after compaction.
+        let mut sides = Vec::new();
+        if wrote {
+            sides.push(SideRecord::of(&c.winner, "winner", None));
+        }
+        if applied.write_error.is_none() {
+            for r in &res.remove {
+                if let Some(l) = c.leaf(r) {
+                    sides.push(SideRecord::of(l, "loser", applied.tombstones.get(r).cloned()));
+                }
+            }
         }
         let rec = Record {
             id: 0,
@@ -1046,8 +1133,51 @@ async fn resolve_one(
             content_hash: applied.content_hash.clone(),
             removed_hashes,
             undoes: None,
+            sides,
+            error: applied.write_error.as_ref().map(|e| {
+                format!(
+                    "storing the kept content on the winner {} failed without a clear answer ({e}); the server may have stored it. No leaf was removed",
+                    c.winner.rev
+                )
+            }),
         };
-        out.log_id = Some(log.append(rec)?);
+        match log.append(rec) {
+            Ok(i) => out.log_id = Some(i),
+            // The server was (or may have been) changed and the log cannot
+            // say so: tell it here, with what it takes to find the old sides.
+            Err(e) => {
+                out.status = "failed";
+                out.detail = Some(format!(
+                    "{e:#}; the resolution is not in the log. The winner was {}{}{}{}",
+                    c.winner.rev,
+                    applied
+                        .written_rev
+                        .as_deref()
+                        .map(|w| format!(", overwritten by {w}"))
+                        .unwrap_or_default(),
+                    applied
+                        .write_error
+                        .as_deref()
+                        .map(|w| format!(", whose overwrite failed without an answer ({w})"))
+                        .unwrap_or_default(),
+                    if applied.removed.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; removed {}", applied.removed.join(", "))
+                    }
+                ));
+                return Ok(out);
+            }
+        }
+    }
+    if let Some(e) = &applied.write_error {
+        out.status = "failed";
+        out.detail = Some(format!(
+            "storing the kept content on the winner {} failed ({e}); the server may have stored it, so the old winner's content is in the log{}: `lsync conflicts undo` brings it back. No leaf was removed",
+            c.winner.rev,
+            out.log_id.map(|i| format!(" (resolution {i})")).unwrap_or_default()
+        ));
+        return Ok(out);
     }
     out.status = if open.is_some() {
         "open"
@@ -1096,6 +1226,46 @@ pub struct Record {
     /// For `undo`: the resolution it undid.
     #[serde(default)]
     pub undoes: Option<u64>,
+    /// Every side the resolution overwrote (the winner, when content was
+    /// stored on it, or may have been) or removed (or tried to), with what
+    /// it takes to bring it back. Records written before this field have
+    /// none: undo then takes the sides from `winner_rev`/`written_rev` and
+    /// `removed_revs`, and reads them from the server or the history table.
+    #[serde(default)]
+    pub sides: Vec<SideRecord>,
+    /// Why the resolution stopped part-way, when it did without knowing
+    /// what the server holds (the winner's write failed without an answer).
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// A side a resolution overwrote or removed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SideRecord {
+    pub rev: String,
+    /// `winner` (its content was overwritten) or `loser` (its leaf removed).
+    pub role: String,
+    /// xxh64 of its content (`None`: it could not be read).
+    pub hash: Option<String>,
+    /// The deletion revision of a removed leaf: CouchDB keeps its body,
+    /// which is the leaf's, through compaction.
+    pub tombstone_rev: Option<String>,
+    /// The fields its content is read from (`path`, `type`, `children`,
+    /// `eden`, `size`, `mtime`, `ctime`, `deleted`), as read: the content
+    /// can be rebuilt from them as long as the chunks exist.
+    pub body: Value,
+}
+
+impl SideRecord {
+    fn of(l: &Leaf, role: &str, tombstone_rev: Option<String>) -> SideRecord {
+        SideRecord {
+            rev: l.rev.clone(),
+            role: role.into(),
+            hash: l.hash(),
+            tombstone_rev,
+            body: l.saved_body(),
+        }
+    }
 }
 
 struct Log {
@@ -1206,17 +1376,38 @@ fn history(log: &Log, json: bool) -> Result<u8> {
     }
     for r in &recs {
         let kept = match (&r.kept_rev, &r.written_rev) {
-            (Some(k), Some(w)) => format!("kept {k} as {w}"),
+            (Some(k), Some(w)) if r.how == "undo" => format!("brought back {k} as {w}"),
+            (Some(k), Some(w)) => format!("stored the content of {k} on the winner {} as {w}", r.winner_rev),
             (Some(k), None) => format!("kept {k}"),
-            (None, Some(w)) => format!("new content as {w}"),
+            (None, Some(w)) => format!("stored new content on the winner {} as {w}", r.winner_rev),
             (None, None) => "kept the winner".into(),
         };
-        let removed = if r.removed_revs.is_empty() {
-            String::new()
-        } else {
-            format!(", removed {}", r.removed_revs.join(", "))
-        };
+        // The leaf whose content went on the winner is named apart.
+        let moved = r
+            .kept_rev
+            .as_ref()
+            .filter(|k| r.written_rev.is_some() && r.removed_revs.contains(k));
+        let mut removed = String::new();
+        if let Some(k) = moved {
+            removed.push_str(&format!(", removed the leaf {k}"));
+        }
+        let others: Vec<&str> = r
+            .removed_revs
+            .iter()
+            .filter(|x| Some(*x) != moved)
+            .map(String::as_str)
+            .collect();
+        if !others.is_empty() {
+            removed.push_str(&format!(", removed {}", others.join(", ")));
+        }
         let undoes = r.undoes.map(|u| format!(" (undoes {u})")).unwrap_or_default();
+        let kept = match &r.error {
+            Some(_) => format!(
+                "the write on the winner {} failed, the server may have stored it",
+                r.winner_rev
+            ),
+            None => kept,
+        };
         println!(
             "{:>4}  {}  {}  {} ({}){undoes}: {kept}{removed}",
             r.id, r.time, r.path, r.how, r.rule
@@ -1229,32 +1420,135 @@ fn history(log: &Log, json: bool) -> Result<u8> {
 // ---------------------------------------------------------------------------
 // undo
 
+/// A side a resolution discarded, as undo sees it.
+struct Discarded {
+    rev: String,
+    /// `winner` (overwritten) or `loser` (removed).
+    role: String,
+    hash: Option<String>,
+    tombstone: Option<String>,
+    body: Option<Value>,
+    /// A removed leaf whose content is what the resolution kept (on the
+    /// winner): nothing of it was lost.
+    kept: bool,
+}
+
+impl Discarded {
+    fn what(&self, id: u64) -> String {
+        match self.role.as_str() {
+            "winner" => format!("the winner {} that resolution {id} overwrote", self.rev),
+            _ => format!("the leaf {} that resolution {id} removed", self.rev),
+        }
+    }
+}
+
+/// Every side a recorded resolution overwrote or removed. Records from
+/// before `sides` was logged give the overwritten winner (`winner_rev`, when
+/// `written_rev` is set) and `removed_revs`, with no saved body.
+fn discarded(rec: &Record) -> Vec<Discarded> {
+    let same_as_kept = |role: &str, hash: &Option<String>| {
+        role != "winner" && hash.is_some() && *hash == rec.content_hash && rec.error.is_none()
+    };
+    if !rec.sides.is_empty() {
+        return rec
+            .sides
+            .iter()
+            .map(|s| Discarded {
+                rev: s.rev.clone(),
+                role: s.role.clone(),
+                hash: s.hash.clone(),
+                tombstone: s.tombstone_rev.clone(),
+                body: Some(s.body.clone()),
+                kept: same_as_kept(&s.role, &s.hash),
+            })
+            .collect();
+    }
+    let mut out = Vec::new();
+    if rec.written_rev.is_some() || rec.error.is_some() {
+        out.push(Discarded {
+            rev: rec.winner_rev.clone(),
+            role: "winner".into(),
+            hash: None,
+            tombstone: None,
+            body: None,
+            kept: false,
+        });
+    }
+    for r in &rec.removed_revs {
+        let hash = rec.removed_hashes.get(r).cloned().flatten();
+        out.push(Discarded {
+            rev: r.clone(),
+            role: "loser".into(),
+            kept: same_as_kept("loser", &hash),
+            hash,
+            tombstone: None,
+            body: None,
+        });
+    }
+    out
+}
+
 async fn undo(ctx: &Ctx, id: u64, rev: Option<String>, dry_run: bool, json: bool) -> Result<u8> {
     let log = Log::new(&ctx.state_dir);
     let recs = log.read()?;
     let Some(rec) = recs.iter().find(|r| r.id == id) else {
         bail!("no resolution {id} in {}", log.path.display());
     };
-    let target = match (&rev, rec.removed_revs.as_slice()) {
-        (Some(r), removed) => removed
-            .iter()
-            .find(|x| *x == r || x.starts_with(r.as_str()))
-            .cloned()
-            .ok_or_else(|| anyhow!("resolution {id} did not remove {r} (it removed {})", removed.join(", ")))?,
-        (None, [one]) => one.clone(),
-        (None, []) => bail!("resolution {id} removed no leaf; there is nothing to bring back"),
-        (None, many) => bail!(
-            "resolution {id} removed {} leaves ({}); name the one to bring back with --rev",
-            many.len(),
-            many.join(", ")
-        ),
+    let sides = discarded(rec);
+    let list = |v: &[&Discarded]| v.iter().map(|d| d.what(id)).collect::<Vec<_>>().join(", ");
+    let target: &Discarded = match &rev {
+        Some(r) => {
+            let hits: Vec<&Discarded> = sides
+                .iter()
+                .filter(|d| d.rev == *r)
+                .chain(sides.iter().filter(|d| d.rev != *r && d.rev.starts_with(r.as_str())))
+                .collect();
+            let all: Vec<&Discarded> = sides.iter().collect();
+            match hits.as_slice() {
+                [] if all.is_empty() => {
+                    bail!("resolution {id} overwrote and removed nothing; there is nothing to bring back")
+                }
+                [] => bail!(
+                    "resolution {id} did not overwrite or remove {r} (it discarded {})",
+                    list(&all)
+                ),
+                [one, ..] if hits.len() == 1 || one.rev == *r => one,
+                _ => bail!("{r} names more than one side of resolution {id} ({})", list(&hits)),
+            }
+        }
+        None => {
+            let lost: Vec<&Discarded> = sides.iter().filter(|d| !d.kept).collect();
+            match lost.as_slice() {
+                [one] => one,
+                [] if sides.is_empty() => {
+                    bail!("resolution {id} overwrote and removed nothing; there is nothing to bring back")
+                }
+                [] => bail!(
+                    "resolution {id} lost no content: {} held the content it kept; there is nothing to bring back",
+                    list(&sides.iter().collect::<Vec<_>>())
+                ),
+                many => bail!(
+                    "resolution {id} discarded {} sides ({}); name the one to bring back with --rev",
+                    many.len(),
+                    list(many)
+                ),
+            }
+        }
     };
+    if target.kept {
+        bail!(
+            "the content of {} is what resolution {id} kept: it is on the winner already{}; there is nothing to bring back",
+            target.rev,
+            rec.written_rev.as_deref().map(|w| format!(" (as {w})")).unwrap_or_default()
+        );
+    }
+    let what = target.what(id);
     if !dry_run && !ctx.two_way {
         bail!("vault {} is pull-only: undo writes to the server", ctx.vault);
     }
     let Some(cur) = ctx.remote.current(&rec.doc_id).await? else {
         bail!(
-            "{} is gone from the server; there is no winner to bring {target} back onto",
+            "{} is gone from the server; there is no winner to bring {what} back onto",
             rec.path
         );
     };
@@ -1275,32 +1569,53 @@ async fn undo(ctx: &Ctx, id: u64, rev: Option<String>, dry_run: bool, json: bool
             rec.path
         );
     }
-    let Some((content, deleted)) = ctx
-        .remote
-        .revision_content(&rec.doc_id, &target, ctx.index.as_ref())
-        .await?
-    else {
+    let current_rev = cur.get("_rev").and_then(Value::as_str).unwrap_or_default().to_string();
+    if target.role == "winner" && current_rev == target.rev {
         bail!(
-            "the content of {target} is gone: the server compacted it away, and this machine's history does not have it"
+            "{} is still at {}: the resolution's write on it did not land, so there is nothing to bring back",
+            rec.path,
+            target.rev
+        );
+    }
+    let want = cx::Wanted {
+        rev: &target.rev,
+        tombstone: target.tombstone.as_deref(),
+        body: target.body.as_ref(),
+        hash: target.hash.as_deref(),
+    };
+    let found = ctx
+        .remote
+        .revision_content(&rec.doc_id, &want, ctx.index.as_ref())
+        .await?;
+    let Some((content, deleted, source)) = found.content else {
+        if !found.mismatched.is_empty() {
+            bail!(
+                "the content read for {} ({}) does not match the hash the log recorded ({}); nothing written",
+                target.rev,
+                found.mismatched.join(", "),
+                target.hash.as_deref().unwrap_or("?")
+            );
+        }
+        let why = if found.unreadable.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", found.unreadable.join("; "))
+        };
+        bail!(
+            "the content of {what} cannot be read: the server compacted its body away and its chunks, the log's saved body and this machine's history do not give it back{why}"
         );
     };
     if deleted {
-        bail!("{target} was a deletion; to delete {} again, delete the file", rec.path);
+        bail!("{what} was a deletion; to delete {} again, delete the file", rec.path);
     }
     let hash = livesync_engine::vaultfs::hash_bytes(&content);
-    if let Some(Some(want)) = rec.removed_hashes.get(&target) {
-        if *want != hash {
-            bail!("the content read for {target} does not match the hash the log recorded ({want}); nothing written");
-        }
-    }
-    let current_rev = cur.get("_rev").and_then(Value::as_str).unwrap_or_default().to_string();
     if dry_run {
-        let v = json!({"dry_run": true, "undoes": id, "path": rec.path, "brings_back": target, "onto": current_rev, "content_hash": hash});
+        let v = json!({"dry_run": true, "undoes": id, "path": rec.path, "brings_back": target.rev, "side": target.role, "source": source, "onto": current_rev, "content_hash": hash});
         if json {
             println!("{}", serde_json::to_string_pretty(&v)?);
         } else {
             println!(
-                "{}: would bring back {target} onto {current_rev}; dry run: nothing was written",
+                "{}: would bring back {what} (read from the {source}) onto {current_rev}; dry run: nothing was written",
                 rec.path
             );
         }
@@ -1324,26 +1639,35 @@ async fn undo(ctx: &Ctx, id: u64, rev: Option<String>, dry_run: bool, json: bool
         path: rec.path.clone(),
         how: "undo".into(),
         rule: "undo".into(),
-        choice: Some(target.clone()),
-        winner_rev: current_rev,
+        choice: Some(target.rev.clone()),
+        winner_rev: current_rev.clone(),
         written_rev: Some(written.clone()),
-        kept_rev: Some(target.clone()),
+        kept_rev: Some(target.rev.clone()),
         removed_revs: vec![],
         content_hash: Some(hash.clone()),
         removed_hashes: BTreeMap::new(),
         undoes: Some(id),
+        // The winner undo overwrote, so that it can be brought back too.
+        sides: vec![SideRecord {
+            rev: current_rev,
+            role: "winner".into(),
+            hash: None,
+            tombstone_rev: None,
+            body: cx::saved_body(&cur),
+        }],
+        error: None,
     };
     let log_id = log.append(new)?;
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &json!({"dry_run": false, "undoes": id, "path": rec.path, "brought_back": target, "written_rev": written, "content_hash": hash, "log_id": log_id})
+                &json!({"dry_run": false, "undoes": id, "path": rec.path, "brought_back": target.rev, "side": target.role, "source": source, "written_rev": written, "content_hash": hash, "log_id": log_id})
             )?
         );
     } else {
         println!(
-            "{}: brought back {target} as {written} [log {log_id}]; {}",
+            "{}: brought back {what} (read from the {source}) as {written} [log {log_id}]; {}",
             rec.path,
             ctx.runs_here()
         );

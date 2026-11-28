@@ -97,6 +97,26 @@ impl Leaf {
     fn same_as(&self, other: &Leaf) -> bool {
         matches!((&self.content, &other.content), (Ok(a), Ok(b)) if a == b) && self.deleted == other.deleted
     }
+
+    /// What it takes to rebuild this leaf's content once CouchDB has
+    /// compacted its body away (the chunks stay): the fields a file
+    /// document's content is read from, as read (decrypted).
+    pub fn saved_body(&self) -> Value {
+        saved_body(&self.body)
+    }
+}
+
+/// The fields of a file document its content is read from (`path`, `type`,
+/// `children`, `eden`, `size`, `mtime`, `ctime`, `deleted`): enough to
+/// rebuild the content from the chunks once CouchDB compacted the body away.
+pub fn saved_body(body: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for k in ["path", "type", "children", "eden", "size", "mtime", "ctime", "deleted"] {
+        if let Some(v) = body.get(k) {
+            out.insert(k.to_string(), v.clone());
+        }
+    }
+    Value::Object(out)
 }
 
 /// A common ancestor of the winner and one loser.
@@ -446,6 +466,14 @@ pub struct Applied {
     pub written_rev: Option<String>,
     /// The leaves deleted.
     pub removed: Vec<String>,
+    /// The deletion (tombstone) revision of each leaf deleted. CouchDB keeps
+    /// a tombstone's body through compaction, and it is the leaf's body, so
+    /// the leaf's content can be read from it as long as its chunks exist.
+    pub tombstones: HashMap<String, String>,
+    /// The write of the kept content on the winner failed without an answer
+    /// that says whether the server stored it (a lost connection, a 5xx):
+    /// the winner may have been overwritten. Nothing else was written.
+    pub write_error: Option<String>,
     /// Leaves that could not be deleted (they changed meanwhile), with why.
     pub not_removed: Vec<(String, String)>,
     /// Why nothing was written (the winner changed since it was read).
@@ -458,7 +486,7 @@ pub struct Applied {
 impl Applied {
     /// Everything planned is done.
     pub fn complete(&self) -> bool {
-        self.refused.is_none() && self.not_removed.is_empty()
+        self.refused.is_none() && self.write_error.is_none() && self.not_removed.is_empty()
     }
 }
 
@@ -638,9 +666,19 @@ impl Remote {
     }
 
     /// The document at `path`, read with its conflicts: `Ok(None)` when it
-    /// has none (or does not exist).
+    /// has none (or does not exist). In a case-insensitive database a
+    /// document whose ID keeps the path's case (written before the plugin
+    /// lower-cased IDs) is found too.
     pub async fn read_path(&self, path: &str, history: Option<&Index>) -> Result<Option<Conflict>> {
-        self.read(&self.doc_id(path), history).await
+        let id = self.doc_id(path);
+        if let Some(c) = self.read(&id, history).await? {
+            return Ok(Some(c));
+        }
+        let legacy = path_to_id(path, false);
+        if legacy == id {
+            return Ok(None);
+        }
+        self.read(&legacy, history).await
     }
 
     /// Read a document's live leaves, their content and their bases.
@@ -861,12 +899,28 @@ impl Remote {
             return Err(EngineError::Other("a resolution never deletes the winning leaf".into()));
         }
         let now = now_ms();
+        let unreadable = |l: &Leaf| {
+            l.content.as_ref().err().map(|e| {
+                EngineError::Other(format!(
+                    "{}: {} cannot be read ({e}); a resolution never keeps a leaf whose content cannot be read",
+                    c.path, l.rev
+                ))
+            })
+        };
         let body = match &r.keep {
-            Keep::Winner => None,
+            Keep::Winner => {
+                if let Some(e) = unreadable(&c.winner).filter(|_| !r.remove.is_empty()) {
+                    return Err(e);
+                }
+                None
+            }
             Keep::Leaf(rev) => {
                 let l = c
                     .leaf(rev)
                     .ok_or_else(|| EngineError::Other(format!("{rev} is not a leaf of {}", c.path)))?;
+                if let Some(e) = unreadable(l) {
+                    return Err(e);
+                }
                 if l.same_as(&c.winner) {
                     None
                 } else {
@@ -909,13 +963,19 @@ impl Remote {
         if let Some(mut b) = body {
             b["_id"] = json!(c.id);
             b["_rev"] = json!(c.winner.rev);
-            match self.couch.put_doc(&b).await? {
-                PutOutcome::Saved { rev } => out.written_rev = Some(rev),
-                PutOutcome::Conflict => {
+            match self.couch.put_doc(&b).await {
+                Ok(PutOutcome::Saved { rev }) => out.written_rev = Some(rev),
+                Ok(PutOutcome::Conflict) => {
                     out.refused = Some(format!(
                         "the winning revision {} changed since it was read; nothing was written",
                         c.winner.rev
                     ));
+                    return Ok(out);
+                }
+                // The server may have stored it: told (and logged) by the
+                // caller, so the old winner can be found; no leaf is deleted.
+                Err(e) => {
+                    out.write_error = Some(e.to_string());
                     return Ok(out);
                 }
             }
@@ -932,7 +992,10 @@ impl Remote {
             // An error here is reported with the leaf, not passed up: what
             // was written before it must still be told (and logged).
             match self.couch.put_doc(&t).await {
-                Ok(PutOutcome::Saved { .. }) => out.removed.push(rev.clone()),
+                Ok(PutOutcome::Saved { rev: tomb }) => {
+                    out.tombstones.insert(rev.clone(), tomb);
+                    out.removed.push(rev.clone());
+                }
                 Ok(PutOutcome::Conflict) => out
                     .not_removed
                     .push((rev.clone(), "changed since it was read; left as it is".into())),
@@ -988,30 +1051,55 @@ impl Remote {
         Ok(count)
     }
 
-    /// A revision's content by ID and revision, for bringing back a removed
-    /// leaf: its body on the server, else the vault's history table.
-    /// `Ok(None)` when neither has it.
-    pub async fn revision_content(
-        &self,
-        id: &str,
-        rev: &str,
-        history: Option<&Index>,
-    ) -> Result<Option<(Vec<u8>, bool)>> {
-        if let DocFetch::Found(body) = self.couch.fetch_rev(id, rev).await? {
+    /// The content of a side a resolution discarded, for bringing it back:
+    /// from the revision's own body on the server, else its tombstone's
+    /// body (a removed leaf), else the body the log saved, else the vault's
+    /// history table. A source whose content does not match `want.hash` is
+    /// passed over (and named in [`Found::mismatched`]).
+    pub async fn revision_content(&self, id: &str, want: &Wanted<'_>, history: Option<&Index>) -> Result<Found> {
+        let mut out = Found::default();
+        let mut bodies: Vec<(&'static str, Value)> = Vec::new();
+        if let DocFetch::Found(b) = self.couch.fetch_rev(id, want.rev).await? {
+            bodies.push(("server", b));
+        }
+        if let Some(t) = want.tombstone {
+            if let DocFetch::Found(b) = self.couch.fetch_rev(id, t).await? {
+                bodies.push(("tombstone", b));
+            }
+        }
+        if let Some(b) = want.body {
+            bodies.push(("log", b.clone()));
+        }
+        let matches = |c: &[u8]| want.hash.is_none_or(|h| h == hash_bytes(c));
+        for (source, mut body) in bodies {
+            body["_id"] = json!(id);
+            body["_rev"] = json!(want.rev);
+            if let Some(o) = body.as_object_mut() {
+                o.remove("_deleted");
+            }
             if let Classified::File(f) = classify_doc(&body) {
                 let chunks = self.fetch_chunks(std::iter::once(&f)).await?;
-                if let Ok(c) = assemble(&f, &chunks) {
-                    let deleted = body.get("deleted").and_then(Value::as_bool).unwrap_or(false);
-                    return Ok(Some((c, deleted)));
+                match assemble(&f, &chunks) {
+                    Ok(c) if matches(&c) => {
+                        out.content = Some((c, f.deleted, source));
+                        return Ok(out);
+                    }
+                    Ok(_) => out.mismatched.push(source),
+                    Err(e) => out.unreadable.push(format!("{source}: {e}")),
                 }
             }
         }
-        if let Some(row) = history.map(|ix| ix.revision(id, rev)).transpose()?.flatten() {
-            if let Some(c) = self.rebuild(&row).await? {
-                return Ok(Some((c, row.deleted)));
+        if let Some(row) = history.map(|ix| ix.revision(id, want.rev)).transpose()?.flatten() {
+            match self.rebuild(&row).await? {
+                Some(c) if matches(&c) => {
+                    out.content = Some((c, row.deleted, "history"));
+                    return Ok(out);
+                }
+                Some(_) => out.mismatched.push("history"),
+                None => out.unreadable.push("history: its chunks cannot be read".into()),
             }
         }
-        Ok(None)
+        Ok(out)
     }
 
     /// The current winner of a document with its conflicts (`None`: gone).
@@ -1051,6 +1139,30 @@ impl Remote {
             PutOutcome::Conflict => None,
         })
     }
+}
+
+/// Where the content of a discarded side may still be had.
+#[derive(Debug, Clone, Copy)]
+pub struct Wanted<'a> {
+    pub rev: &'a str,
+    /// The tombstone revision, for a removed leaf.
+    pub tombstone: Option<&'a str>,
+    /// The body the log saved ([`Leaf::saved_body`]).
+    pub body: Option<&'a Value>,
+    /// xxh64 of its content, when known.
+    pub hash: Option<&'a str>,
+}
+
+/// What [`Remote::revision_content`] found.
+#[derive(Debug, Default)]
+pub struct Found {
+    /// The content, whether it is a (soft) deletion, and the source:
+    /// `server`, `tombstone`, `log` or `history`.
+    pub content: Option<(Vec<u8>, bool, &'static str)>,
+    /// Sources whose content did not match the hash.
+    pub mismatched: Vec<&'static str>,
+    /// Sources whose chunks could not be read, with why.
+    pub unreadable: Vec<String>,
 }
 
 fn generation(rev: &str) -> u64 {

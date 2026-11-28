@@ -526,6 +526,20 @@ impl Mock {
         format!("1-{hash}")
     }
 
+    /// CouchDB's compaction: every revision that is not a leaf loses its
+    /// body (leaves, tombstones included, keep theirs).
+    pub fn compact(&self) {
+        let mut st = self.state.lock().unwrap();
+        for t in st.trees.values_mut() {
+            let parents: HashSet<String> = t.revs.values().filter_map(|n| n.parent.clone()).collect();
+            for (r, n) in t.revs.iter_mut() {
+                if parents.contains(r) {
+                    n.body = None;
+                }
+            }
+        }
+    }
+
     /// Store chunks for `pieces` and return their IDs.
     pub fn put_chunks(&self, pieces: &[&str]) -> Vec<String> {
         pieces
