@@ -16,9 +16,9 @@
 # the keystore is never created: a missing properties file is an error.
 #
 # Version: LIVESYNC_VERSION_CODE and LIVESYNC_VERSION_NAME override the
-# defaults (928; <crate version>-api28+<sha>). The release workflow sets both.
+# defaults (929; <crate version>-api28+<sha>). The release workflow sets both.
 #
-# Branch android9-minsdk28 (minSdk 28, for Android 9): the default versionCode
+# Branches android9-* (minSdk 28, for Android 9): the default versionCode
 # is fixed at API28_VERSION_CODE, inside 900-999. Release codes are
 # VERSION_CODE_BASE (1000, release.yml) plus the run number, so always 1001 or
 # more: no release can share this code, a release (should one ever support
@@ -27,7 +27,7 @@
 # builds from main use the commit count (60 when this was set), so on an
 # Android 11+ phone running a main hand build this build installs as an
 # upgrade, and main hand builds are then refused until the app is uninstalled
-# (losing its settings) or LIVESYNC_VERSION_CODE is set above 928. Raise the
+# (losing its settings) or LIVESYNC_VERSION_CODE is set above 929. Raise the
 # code within 900-999 if a newer API 28 build must install over an older one
 # with a lower code.
 #
@@ -95,7 +95,7 @@ fi
 CRATE_VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
 SHA=$(git rev-parse --short=8 HEAD)
 DIRTY=$(git diff --quiet HEAD -- . ':!dist' 2>/dev/null || echo "-dirty")
-API28_VERSION_CODE=928
+API28_VERSION_CODE=929
 VERSION_NAME=${LIVESYNC_VERSION_NAME:-"$CRATE_VERSION-api28+$SHA$DIRTY"}
 VERSION_CODE=${LIVESYNC_VERSION_CODE:-$API28_VERSION_CODE}
 [[ "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]] || { echo "bad versionCode $VERSION_CODE" >&2; exit 1; }
