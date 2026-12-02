@@ -1041,3 +1041,92 @@ async fn the_status_tells_settings_written_after_obsidian_last_saved_its_workspa
     env.write(".obsidian/workspace.json", "{\"x\":1}");
     assert!(!e.status().unwrap().settings.unwrap().changed_since_obsidian);
 }
+
+/// What lsync pushed, for upstream to read (`tools/golden/hidden-verify.mjs`).
+/// Not in the gate; run by hand:
+///
+/// ```sh
+/// LSYNC_HIDDEN_EXPORT=$PWD/target/hidden-export.json \
+///   cargo test -p livesync-engine --test settings -- --ignored hidden_export
+/// node tools/golden/hidden-verify.mjs target/hidden-export.json
+/// ```
+#[tokio::test]
+#[ignore = "writes a file for tools/golden/hidden-verify.mjs; run by hand"]
+async fn hidden_export() {
+    let out = std::env::var("LSYNC_HIDDEN_EXPORT").expect("LSYNC_HIDDEN_EXPORT=<file>");
+    let env = Env::new().await;
+    // Stored before: a JSON as an older plugin stored it (`plain`), and a
+    // snippet this device deletes.
+    let text = "{\"legacy\":true}";
+    let children = env.mock.put_chunks(&[text]);
+    let mut doc = hidden_entry(".obsidian/types.json", &children, 5, text.len() as u64, true);
+    doc["type"] = json!("plain");
+    env.mock.put(doc);
+    env.put_hidden(".obsidian/snippets/old.css", b"old {}\n");
+    env.engine(share()).sync_once().await.unwrap();
+    // This device's files: JSON, text with non-ASCII, a binary, an update, a deletion.
+    let binary: Vec<u8> = (0..3000u32).map(|i| (i * 7919 % 251) as u8).collect();
+    env.write(
+        ".obsidian/app.json",
+        &pretty(&json!({"theme": "obsidian", "nested": {"a": [1, 2]}})),
+    );
+    env.write(
+        ".obsidian/snippets/wide.css",
+        "/* bred – søk */\n.wide { max-width: 100%; }\n",
+    );
+    let font = env.vault().join(".obsidian/themes/T/font.woff2");
+    std::fs::create_dir_all(font.parent().unwrap()).unwrap();
+    std::fs::write(&font, &binary).unwrap();
+    env.write(".obsidian/types.json", &pretty(&json!({"legacy": false})));
+    std::fs::remove_file(env.vault().join(".obsidian/snippets/old.css")).unwrap();
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!((r.pushed, r.deleted), (4, 1), "{r:?}");
+
+    let b64 = |b: &[u8]| livesync_model::codec::base64_encode(b);
+    let expected = vec![
+        (
+            ".obsidian/app.json",
+            std::fs::read(env.vault().join(".obsidian/app.json")).unwrap(),
+            "newnote",
+            false,
+        ),
+        (
+            ".obsidian/snippets/wide.css",
+            std::fs::read(env.vault().join(".obsidian/snippets/wide.css")).unwrap(),
+            "plain",
+            false,
+        ),
+        (".obsidian/themes/T/font.woff2", binary.clone(), "newnote", false),
+        (
+            ".obsidian/types.json",
+            std::fs::read(env.vault().join(".obsidian/types.json")).unwrap(),
+            "newnote",
+            false,
+        ),
+        (".obsidian/snippets/old.css", vec![], "plain", true),
+    ];
+    let st = env.mock.state.lock().unwrap();
+    let mut docs = serde_json::Map::new();
+    let mut chunks = serde_json::Map::new();
+    for (path, ..) in &expected {
+        let id = id(path);
+        let d = st.docs[&id].clone();
+        for c in d["children"].as_array().unwrap() {
+            let c = c.as_str().unwrap();
+            chunks.insert(c.into(), json!(st.chunk_data(c).unwrap()));
+        }
+        docs.insert(id, d);
+    }
+    let export = json!({
+        "caseInsensitive": true,
+        "docs": docs,
+        "chunks": chunks,
+        "expected": expected.iter().map(|(p, bytes, t, del)| json!({
+            "path": p, "base64": b64(bytes), "type": t, "deleted": del,
+        })).collect::<Vec<_>>(),
+    });
+    std::fs::write(&out, serde_json::to_vec_pretty(&export).unwrap()).unwrap();
+    eprintln!("wrote {out}");
+}
