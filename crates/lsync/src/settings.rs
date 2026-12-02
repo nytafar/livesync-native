@@ -33,6 +33,12 @@ pub enum SettingsCmd {
     Set {
         /// off, follow or share
         mode: String,
+        /// Items as KIND/NAME, * matching within the name. Kinds: config (a
+        /// file directly in .obsidian/: config/app.json), snippet
+        /// (snippet/wide.css), theme (theme/Minimal), plugin (a plugin's
+        /// files but data.json: plugin/dataview), plugin-data (its
+        /// data.json: plugin-data/dataview), other (anything else, by its
+        /// first folder). None: the default mode for items no list names
         patterns: Vec<String>,
     },
     /// Replace the server's settings with this device's for its share items
@@ -253,6 +259,11 @@ pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: Se
             set("share", list(&t.share))?;
             let saved = file.save(&ctx.dirs).map_err(|e| anyhow!(e))?;
             let t = saved.vault[&name].settings.clone().unwrap_or_default();
+            for p in &patterns {
+                if let Some(why) = livesync_model::settings::ineffective(&t, mode, p) {
+                    println!("note: {why}");
+                }
+            }
             if new_table {
                 println!("settings sync is on for vault {name}: .obsidian/ is taken from the server, item by item");
             }

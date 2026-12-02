@@ -105,6 +105,9 @@ pub fn never_synced(vault_path: &str) -> Option<&'static str> {
     if vault_path.split('/').any(|s| s == "node_modules" || s == ".git") {
         return Some("a node_modules or .git folder");
     }
+    if vault_path.rsplit('/').next() == Some(".DS_Store") {
+        return Some("macOS's folder metadata (.DS_Store)");
+    }
     let item = item_of(vault_path)?;
     match (item.kind, item.name.as_str()) {
         (ItemKind::Plugin | ItemKind::PluginData, LIVESYNC_PLUGIN_ID) => {
@@ -141,7 +144,7 @@ impl Mode {
             "off" => Ok(Mode::Off),
             "follow" => Ok(Mode::Follow),
             "share" => Ok(Mode::Share),
-            _ => Err("unknown mode (use off, follow or share)".into()),
+            other => Err(format!("unknown mode {other:?} (use off, follow or share)")),
         }
     }
 }
@@ -322,6 +325,58 @@ pub fn plugin_list_pushable(remote: Option<&[u8]>, local: &[u8], hide: impl Fn(&
     Ok(())
 }
 
+/// Why setting `pattern` to `mode` cannot take effect, if it cannot: the
+/// item is never synced, or a more restrictive list still matches it
+/// (`follow theme/X` under `off theme/*`).
+pub fn ineffective(table: &SettingsTable, mode: Mode, pattern: &str) -> Option<String> {
+    let (kind, name) = pattern.split_once('/')?;
+    let kind = ItemKind::parse(kind)?;
+    if !name.contains('*') {
+        let path = match kind {
+            ItemKind::Config => format!("{CONFIG_DIR}/{name}"),
+            ItemKind::Snippet => format!("{CONFIG_DIR}/snippets/{name}"),
+            ItemKind::Theme => format!("{CONFIG_DIR}/themes/{name}/theme.css"),
+            ItemKind::Plugin => format!("{CONFIG_DIR}/plugins/{name}/main.js"),
+            ItemKind::PluginData => format!("{CONFIG_DIR}/plugins/{name}/data.json"),
+            ItemKind::Other => format!("{CONFIG_DIR}/{name}/file"),
+        };
+        if let Some(why) = never_synced(&path) {
+            return Some(format!("{pattern} is never synced: {why}"));
+        }
+    }
+    let stricter: Vec<(&str, &Vec<String>)> = match mode {
+        Mode::Off => vec![],
+        Mode::Follow => vec![("off", &table.off)],
+        Mode::Share => vec![("off", &table.off), ("follow", &table.follow)],
+    };
+    for (list, patterns) in stricter {
+        for p in patterns {
+            let covers = match p.split_once('/') {
+                Some((k, n)) => {
+                    k == kind.as_str()
+                        && (n == "*"
+                            || p == pattern
+                            || (!name.contains('*')
+                                && pattern_matches(
+                                    p,
+                                    &Item {
+                                        kind,
+                                        name: name.to_string(),
+                                    },
+                                )))
+                }
+                None => false,
+            };
+            if covers {
+                return Some(format!(
+                    "{pattern} stays {list}: the {list} list's {p:?} still matches it (the most restrictive mode wins)"
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// The plugin list after a pass: `result` without the IDs the projection
 /// hid from the remote list (`hidden`), so a local list never keeps
 /// enabling what is hidden here, on first contact as well. An ID only the
@@ -481,6 +536,45 @@ mod tests {
         assert!(project_plugin_list(b"{\"a\":1}", |_| false).is_none());
         assert!(project_plugin_list(b"[1]", |_| false).is_none());
         assert!(project_plugin_list(b"not json", |_| false).is_none());
+    }
+
+    #[test]
+    fn patterns_that_cannot_take_effect_say_why() {
+        let t = SettingsTable {
+            mode: None,
+            off: vec!["theme/*".into(), "plugin/git".into()],
+            follow: vec!["snippet/a*".into()],
+            share: vec![],
+        };
+        let e = ineffective(&t, Mode::Follow, "theme/Minimal").unwrap();
+        assert!(e.contains("stays off") && e.contains("theme/*"), "{e}");
+        assert!(ineffective(&t, Mode::Share, "plugin/git")
+            .unwrap()
+            .contains("stays off"));
+        assert!(ineffective(&t, Mode::Share, "snippet/abc.css")
+            .unwrap()
+            .contains("stays follow"));
+        assert!(ineffective(&t, Mode::Share, "config/workspace.json")
+            .unwrap()
+            .contains("never synced"));
+        assert!(ineffective(&t, Mode::Share, "plugin/obsidian-livesync")
+            .unwrap()
+            .contains("never synced"));
+        assert_eq!(ineffective(&t, Mode::Share, "snippet/b.css"), None);
+        assert_eq!(
+            ineffective(&t, Mode::Off, "config/workspace.json").map(|_| ()),
+            Some(())
+        );
+        assert_eq!(ineffective(&t, Mode::Off, "theme/Minimal"), None);
+        assert_eq!(
+            never_synced(".obsidian/plugins/x/.DS_Store"),
+            Some("macOS's folder metadata (.DS_Store)")
+        );
+        assert_eq!(never_synced(".obsidian/app.json.bak"), None);
+        assert_eq!(
+            Mode::parse("shar").unwrap_err(),
+            "unknown mode \"shar\" (use off, follow or share)"
+        );
     }
 
     #[test]
