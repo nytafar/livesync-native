@@ -412,6 +412,12 @@ impl Filters {
         self.regex_verdict(path).map(|v| v == Verdict::NotInSyncOnly)
     }
 
+    /// Whether `syncIgnoreRegEx` ignores it, whatever `syncOnlyRegEx` says
+    /// (hidden files: upstream applies only the ignore list to them).
+    pub(crate) fn ignore_regex_hits(&self, path: &str) -> bool {
+        self.ignore_re.iter().any(|r| rule_hit(r, path))
+    }
+
     fn regex_verdict(&self, path: &str) -> Option<Verdict> {
         // Upstream checks syncOnlyRegEx first, then syncIgnoreRegEx.
         if !self.only_re.is_empty() && !self.only_re.iter().any(|r| rule_hit(r, path)) {

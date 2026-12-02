@@ -8,6 +8,7 @@ version.workspace = true
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 livesync-engine = { version = "0.1.0", path = "../livesync-engine" }
+livesync-merge = { version = "0.1.0", path = "../livesync-merge" }
 livesync-host = { version = "0.1.0", path = "../livesync-host" }
 livesync-model = { version = "0.1.0", path = "../livesync-model" }
 livesync-remote = { version = "0.1.0", path = "../livesync-remote" }

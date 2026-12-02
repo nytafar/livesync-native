@@ -7,6 +7,7 @@ use crate::service::{self, Change};
 use anyhow::{anyhow, bail, Result};
 use clap::Subcommand;
 use livesync_engine::Index;
+use livesync_merge::settings::{is_json_path, same};
 use livesync_model::hidden::CONFIG_DIR;
 use livesync_model::settings::{
     check_pattern, item_of, never_synced, project_plugin_list, Item, ItemKind, Mode, SettingsTable, LIVESYNC_PLUGIN_ID,
@@ -46,23 +47,6 @@ pub struct ItemState {
     pub state: String,
     /// Files of the item here.
     pub files: usize,
-}
-
-fn is_json_path(path: &str) -> bool {
-    path.ends_with(".json")
-}
-
-/// The same content: JSON by value, anything else byte for byte.
-fn same(a: &[u8], b: &[u8], json: bool) -> bool {
-    if json {
-        if let (Ok(x), Ok(y)) = (
-            serde_json::from_slice::<serde_json::Value>(a),
-            serde_json::from_slice::<serde_json::Value>(b),
-        ) {
-            return x == y;
-        }
-    }
-    a == b
 }
 
 /// A file under `.obsidian/` as found locally.

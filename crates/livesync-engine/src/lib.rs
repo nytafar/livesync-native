@@ -22,6 +22,7 @@ pub mod logbridge;
 pub mod platform;
 pub mod push;
 mod scopesync;
+pub mod settings;
 pub mod vaultfs;
 pub mod watcher;
 

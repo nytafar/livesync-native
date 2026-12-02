@@ -772,6 +772,9 @@ pub(crate) struct Inner {
     /// This session may write to the remote (the two-way commands): only
     /// then may the gate create missing sync parameters.
     pub(crate) may_write: AtomicBool,
+    /// A settings pass is owed (`settings.rs`).
+    pub(crate) settings_owed: AtomicBool,
+    pub(crate) settings_report: Mutex<crate::settings::SettingsReport>,
     // Fields drop in declaration order: the vault lock goes before the state
     // lock, and the state lock last of all, so whoever waits for the state
     // lock (the FFI host restarting a profile) finds the vault free too.
@@ -1040,6 +1043,8 @@ impl Engine {
                 last_milestone: Mutex::new(None),
                 crypto: tokio::sync::Mutex::new(None),
                 may_write: AtomicBool::new(false),
+                settings_owed: AtomicBool::new(true),
+                settings_report: Mutex::new(Default::default()),
                 _vault_lock: vault_lock,
                 _state_lock: state_lock,
             }),
@@ -1987,6 +1992,7 @@ impl Engine {
                 self.log_progress(start, &before, resp.pending);
             }
             if n == 0 || resp.pending == Some(0) {
+                self.settings_if_owed().await?;
                 return self.clear_content_stop();
             }
         }
@@ -1999,8 +2005,13 @@ impl Engine {
         // Our temp files lie where we write: not in ignored folders, nor in
         // dot-folders other than allowlisted ones.
         let filters = self.filters();
+        let settings = self.settings_table().is_some();
         let swept = vaultfs::sweep_temp_files_in(vault, |rel| {
             let name = rel.rsplit('/').next().unwrap_or(rel);
+            // Settings sync writes in `.obsidian/` (symlinks are never entered).
+            if settings && (rel == livesync_model::hidden::CONFIG_DIR || livesync_model::hidden::in_config_dir(rel)) {
+                return livesync_model::settings::never_synced(rel).is_none();
+            }
             (!name.starts_with('.') || filters.dot.covers(rel))
                 && !matches!(filters.folder_state(rel), IgnoreState::Ignored(_))
         });
@@ -2065,6 +2076,9 @@ impl Engine {
                 continue;
             }
             held.remove(&row.id);
+            if row.id.starts_with(livesync_model::hidden::HIDDEN_PREFIX) && self.settings_table().is_some() {
+                self.owe_settings();
+            }
             let doc = match row.doc {
                 Some(d) => d,
                 None if row.deleted => {
@@ -3817,6 +3831,9 @@ impl Engine {
                                     ix.set_meta(meta::LAST_PULL, &vaultfs::now_ms().to_string())
                                 })?;
                                 self.log_progress(session, &before, resp.pending);
+                                if let Err(e) = self.settings_if_owed().await {
+                                    self.record_error(&e);
+                                }
                             }
                             Err(e) => {
                                 self.record_error(&e);

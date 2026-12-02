@@ -237,6 +237,7 @@ mod dmp;
 mod frontmatter;
 mod json;
 mod lines;
+pub mod settings;
 
 use dmp::{Budget, OutOfBudget};
 pub use lines::Labels;
