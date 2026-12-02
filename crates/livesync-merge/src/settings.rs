@@ -300,6 +300,58 @@ pub fn take(base: Option<&[u8]>, local: Option<&[u8]>, remote: Option<&[u8]>, js
     }
 }
 
+/// The remote document of a file, for giving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteDoc {
+    /// No document.
+    None,
+    /// Deleted; the deletion was taken here at `seen_ms`.
+    Deleted { seen_ms: i64 },
+    /// A live document.
+    Live,
+}
+
+/// What a `share` file gives to the remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Give {
+    Nothing,
+    /// The local file, as a child of the revision the base came from (or a
+    /// new document).
+    Push,
+    /// The deletion, as a child of the base's revision.
+    Delete,
+}
+
+/// The giving rule, after taking (so `base` is the content applied from the
+/// remote's current revision; `None`: no base, or the base is a deletion).
+/// `local` is the file's bytes and mtime.
+///
+/// - A live remote with a base: a local change is pushed (JSON compared by
+///   value, so a rewrite in another layout is no change), a local deletion
+///   is pushed. Without a base nothing: the file is taken first.
+/// - A remote deletion: a local file is pushed only when it changed after
+///   the deletion was taken (a file kept at first contact is not revived).
+/// - No document: a local file is pushed.
+///
+/// A file this device never had a base for is never deleted remotely.
+pub fn give(base: Option<&[u8]>, local: Option<(&[u8], i64)>, remote: RemoteDoc, json: bool) -> Give {
+    match (remote, base, local) {
+        (RemoteDoc::Live, Some(b), Some((l, _))) => {
+            if same(l, b, json) {
+                Give::Nothing
+            } else {
+                Give::Push
+            }
+        }
+        (RemoteDoc::Live, Some(_), None) => Give::Delete,
+        (RemoteDoc::Live, None, _) => Give::Nothing,
+        (RemoteDoc::Deleted { seen_ms }, _, Some((_, mtime))) if mtime > seen_ms => Give::Push,
+        (RemoteDoc::Deleted { .. }, _, _) => Give::Nothing,
+        (RemoteDoc::None, _, Some(_)) => Give::Push,
+        (RemoteDoc::None, _, None) => Give::Nothing,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +535,26 @@ mod tests {
         assert!(is_json_path(".obsidian/Hotkeys.JSON"));
         assert!(!is_json_path(".obsidian/snippets/a.css"));
         assert!(!is_json_path("json"));
+    }
+
+    #[test]
+    fn giving() {
+        let b = br#"{"a":1}"#;
+        let live = RemoteDoc::Live;
+        // A rewrite in another layout is no change; a value change is.
+        assert_eq!(give(Some(b), Some((b"{\n  \"a\": 1\n}", 9)), live, true), Give::Nothing);
+        assert_eq!(give(Some(b), Some((br#"{"a":2}"#, 9)), live, true), Give::Push);
+        assert_eq!(give(Some(b"x"), Some((b"x ", 9)), live, false), Give::Push);
+        assert_eq!(give(Some(b), None, live, true), Give::Delete);
+        // No base: never deleted remotely, never pushed over a live document.
+        assert_eq!(give(None, None, live, true), Give::Nothing);
+        assert_eq!(give(None, Some((b, 9)), live, true), Give::Nothing);
+        assert_eq!(give(None, None, RemoteDoc::None, true), Give::Nothing);
+        assert_eq!(give(None, Some((b, 9)), RemoteDoc::None, true), Give::Push);
+        // Over a deletion: only a file changed after it was taken.
+        let del = RemoteDoc::Deleted { seen_ms: 10 };
+        assert_eq!(give(None, Some((b, 9)), del, true), Give::Nothing);
+        assert_eq!(give(None, Some((b, 11)), del, true), Give::Push);
+        assert_eq!(give(None, None, del, true), Give::Nothing);
     }
 }

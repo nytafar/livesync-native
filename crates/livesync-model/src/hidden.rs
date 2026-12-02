@@ -80,6 +80,24 @@ pub fn hidden_entry(vault_path: &str, children: &[String], mtime: i64, size: u64
     })
 }
 
+/// A changed file stored over the document `stored` (its winning revision,
+/// deleted or not), as the plugin stores it: `storeInternalFileToDatabaseCore`
+/// spreads the stored entry (CmdHiddenFileSync.ts 1806-1814) and commonlib's
+/// `putDBEntry` keeps its ID, path and ctime and sets the type from the
+/// content, which the plugin reads by the file's name (EntryManagerImpls.ts
+/// 342-371). So a `.json` an older plugin stored as `plain` becomes
+/// `newnote`, as 1.0.53 writes it. Without `_rev`; the caller adds the
+/// revision it read.
+pub fn hidden_update(stored: &Value, children: &[String], mtime: i64, size: u64) -> Option<Value> {
+    let doc_path = stored.get("path")?.as_str()?;
+    let vault_path = vault_path_of(doc_path)?;
+    let mut d = hidden_entry(vault_path, children, mtime, size, false);
+    d["_id"] = stored.get("_id")?.clone();
+    d["path"] = json!(doc_path);
+    d["ctime"] = stored.get("ctime").cloned().unwrap_or(json!(0));
+    Some(d)
+}
+
 /// The deletion the plugin puts over a stored hidden document `stored` (as
 /// read with its `_rev`): the metadata `readDBEntryMeta` makes of it, with
 /// `mtime` now, `size` 0, no children and `deleted: true`. `vault_path` is

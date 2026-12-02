@@ -373,7 +373,7 @@ impl IgnoreFiles {
 }
 
 /// The local filters of one vault (all but the folder scope).
-pub(crate) struct Filters {
+pub struct Filters {
     pub(crate) dot: DotAllow,
     pub(crate) ignore_re: Vec<RegexRule>,
     pub(crate) only_re: Vec<RegexRule>,
@@ -412,10 +412,20 @@ impl Filters {
         self.regex_verdict(path).map(|v| v == Verdict::NotInSyncOnly)
     }
 
-    /// Whether `syncIgnoreRegEx` ignores it, whatever `syncOnlyRegEx` says
-    /// (hidden files: upstream applies only the ignore list to them).
-    pub(crate) fn ignore_regex_hits(&self, path: &str) -> bool {
-        self.ignore_re.iter().any(|r| rule_hit(r, path))
+    /// What keeps a settings file (under `.obsidian/`) out, if anything:
+    /// `syncIgnoreRegEx` (whatever `syncOnlyRegEx` says: upstream applies
+    /// only the ignore list to hidden files) or an ignore file, named with
+    /// the deciding pattern (`ignore_regex: <rule>`, `.gitignore:3:.obsidian/`).
+    pub fn settings_exclusion(&self, path: &str) -> Option<String> {
+        if let Some(r) = self.ignore_re.iter().find(|r| rule_hit(r, path)) {
+            let neg = if r.negate { "!!" } else { "" };
+            return Some(format!("ignore_regex: {neg}{}", r.re.as_str()));
+        }
+        match self.ignore_state(path) {
+            IgnoreState::Synced { .. } => None,
+            IgnoreState::Ignored(by) => Some(by.describe()),
+            IgnoreState::Unknown { file, why } => Some(format!("{file} cannot be read ({why})")),
+        }
     }
 
     fn regex_verdict(&self, path: &str) -> Option<Verdict> {
@@ -596,6 +606,12 @@ pub fn check_ignore_file_names(names: &[String]) -> Result<Vec<String>, String> 
 
 impl FilterSettings {
     /// Build the filters (reading ignore files from `vault` when on).
+    /// The filters of a vault folder as they stand now (ignore files read
+    /// from disk), for a look without an engine (`lsync settings ls`).
+    pub fn for_vault(&self, vault: &Path, case_sensitive: bool) -> Result<Filters, String> {
+        self.build(vault, case_sensitive)
+    }
+
     pub(crate) fn build(&self, vault: &Path, case_sensitive: bool) -> Result<Filters, String> {
         let dot = DotAllow::new(&self.sync_dot_paths)?;
         let ignore_re = match &self.ignore_regex {

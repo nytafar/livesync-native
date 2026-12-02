@@ -26,8 +26,7 @@ pub enum SettingsCmd {
         json: bool,
     },
     /// Put items in a mode: off (never read or written here), follow (taken
-    /// from the server; nothing pushed) or share (two-way; for now taken as
-    /// follow). Patterns are KIND/NAME with * within the name: config/app.json,
+    /// from the server; nothing pushed) or share (two-way). Patterns are KIND/NAME with * within the name: config/app.json,
     /// plugin/obsidian-git, plugin-data/*, theme/*, snippet/*, other/*. With
     /// no pattern, set the mode of every item no list names; a vault without
     /// a table gets one, which turns settings sync on
@@ -173,9 +172,6 @@ pub fn item_states(vault: &Path, index: Option<&Index>, table: &SettingsTable) -
                     hidden.join(", ")
                 ));
             }
-            if mode == Mode::Share {
-                s.push_str("; share: not pushed yet");
-            }
             s
         };
         out.push(ItemState {
@@ -253,9 +249,6 @@ pub fn run(ctx: &Setup, sel: &Selected, cmd: SettingsCmd) -> Result<u8> {
                     println!("  {label:<8} {}", l.join(", "));
                 }
             }
-            if mode == Mode::Share {
-                println!("note: share is taken as follow for now; nothing under .obsidian/ is pushed yet");
-            }
             service::config_changed(ctx, &Change::Vault(name));
             Ok(0)
         }
@@ -328,7 +321,7 @@ mod tests {
         assert!(get("plugin-data/obsidian-livesync").state.starts_with("never synced"));
         assert!(get("plugin/git").state.starts_with("off"));
         assert_eq!(get("plugin/git").files, 1, "node_modules is not entered");
-        assert!(get("snippet/a.css").state.ends_with("share: not pushed yet"));
+        assert_eq!(get("snippet/a.css").state, "local only");
         assert_eq!(get("snippet/a.css").mode, "share");
         assert!(get("other/plugins").state.contains("symlink"), "{s:?}");
     }

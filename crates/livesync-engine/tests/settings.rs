@@ -169,11 +169,11 @@ async fn follow_takes_settings_and_writes_nothing_to_the_remote() {
     with.mock.clear_requests();
     without.mock.clear_requests();
 
-    let t = table(Some(Mode::Follow), &[], &["snippet/*"]);
+    let t = table(Some(Mode::Follow), &[], &[]);
     with.engine(Some(t)).sync_once().await.unwrap();
     without.engine(None).sync_once().await.unwrap();
 
-    // Taken: the settings, the snippet (share waits for the pushing half).
+    // Taken: the settings, the snippet, a plugin and its data.
     assert_eq!(
         with.json(".obsidian/app.json"),
         json!({"theme": "dark", "fontSize": 16})
@@ -218,14 +218,16 @@ async fn follow_takes_settings_and_writes_nothing_to_the_remote() {
         "the same documents on both remotes"
     );
 
-    // A second sync after local edits under `.obsidian/` pushes nothing either.
+    // A second sync after local edits under `.obsidian/` (a change, a new
+    // file, a deletion) pushes nothing either.
     with.write(
         ".obsidian/app.json",
         &pretty(&json!({"theme": "light", "fontSize": 16})),
     );
     with.write(".obsidian/snippets/new.css", "a {}\n");
+    std::fs::remove_file(with.vault().join(".obsidian/snippets/wide.css")).unwrap();
     with.mock.clear_requests();
-    let e = with.engine(Some(table(Some(Mode::Share), &[], &[])));
+    let e = with.engine(Some(table(Some(Mode::Follow), &[], &[])));
     e.sync_once().await.unwrap();
     let docs: Vec<_> = with
         .mock
@@ -467,5 +469,444 @@ async fn the_ignore_regex_applies_and_sync_only_does_not() {
     e.pull_once().await.unwrap();
     assert_eq!(env.json(".obsidian/app.json"), json!({"a": 1}));
     assert!(env.read(".obsidian/hotkeys.json").is_none());
-    assert_eq!(e.settings_report().skipped.get("ignore-regex"), Some(&1));
+    assert_eq!(e.settings_report().ignored.get("ignore_regex: hotkeys"), Some(&1));
+}
+
+// ---------------------------------------------------------------------------
+// Giving (`share`)
+
+fn share() -> Option<SettingsTable> {
+    Some(table(Some(Mode::Share), &[], &[]))
+}
+
+fn id(path: &str) -> String {
+    hidden_doc_id(path, true)
+}
+
+fn rev_of(m: &Mock, path: &str) -> String {
+    m.doc(&id(path)).unwrap()["_rev"].as_str().unwrap().to_string()
+}
+
+fn content_json(m: &Mock, path: &str) -> Value {
+    serde_json::from_slice(&m.content(&id(path)).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn share_pushes_changes_new_files_and_deletions_as_the_plugin_stores_them() {
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/app.json", &json!({"theme": "dark"}));
+    env.put_hidden(".obsidian/snippets/old.css", b"old {}\n");
+    env.engine(share()).sync_once().await.unwrap();
+    let r0 = rev_of(&env.mock, ".obsidian/app.json");
+    let ctime0 = env.mock.doc(&id(".obsidian/app.json")).unwrap()["ctime"].clone();
+
+    env.write(".obsidian/app.json", &pretty(&json!({"theme": "light"})));
+    env.write(".obsidian/snippets/new.css", "new {}\n");
+    std::fs::remove_file(env.vault().join(".obsidian/snippets/old.css")).unwrap();
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!((r.pushed, r.deleted), (2, 1), "{r:?}");
+    drop(e);
+
+    // A change: a child of the revision the base came from.
+    let tree = env.mock.state.lock().unwrap().trees[&id(".obsidian/app.json")].clone();
+    let w = tree.winner().unwrap();
+    assert_eq!(tree.revs[&w].parent.as_deref(), Some(r0.as_str()));
+    assert!(tree.conflicts().is_empty());
+    assert_eq!(content_json(&env.mock, ".obsidian/app.json"), json!({"theme": "light"}));
+    let d = env.mock.doc(&id(".obsidian/app.json")).unwrap();
+    assert_eq!(d["type"], "newnote");
+    assert_eq!(d["path"], "i:.obsidian/app.json");
+    assert_eq!(d["ctime"], ctime0, "the stored ctime is kept");
+    // A new file: as the plugin stores a new one.
+    let n = env.mock.doc(&id(".obsidian/snippets/new.css")).unwrap();
+    assert_eq!((n["type"].as_str(), n["ctime"].as_i64()), (Some("plain"), Some(0)));
+    assert_eq!(
+        env.mock.content(&id(".obsidian/snippets/new.css")).unwrap(),
+        b"new {}\n"
+    );
+    // A deletion: upstream's shape.
+    let del = env.mock.doc(&id(".obsidian/snippets/old.css")).unwrap();
+    assert_eq!(del["deleted"], true);
+    assert_eq!(del["size"], 0);
+    assert_eq!(del["children"], json!([]));
+    assert!(del.get("_deleted").is_none(), "a soft deletion, as the plugin's");
+
+    // Nothing more: our own revisions come back as the base.
+    env.mock.clear_requests();
+    env.engine(share()).sync_once().await.unwrap();
+    assert!(no_doc_writes(&env.mock), "{:?}", env.mock.writes());
+}
+
+fn no_doc_writes(m: &Mock) -> bool {
+    m.writes().iter().all(|(_, p)| p.contains("/_local/"))
+}
+
+#[tokio::test]
+async fn share_pushes_no_churn() {
+    let env = Env::new().await;
+    env.put_hidden(".obsidian/app.json", br#"{"a":1,"b":[1,2]}"#);
+    env.put_hidden(".obsidian/snippets/x.css", b"x {}\n");
+    env.engine(share()).sync_once().await.unwrap();
+    // Obsidian rewrites the files without changing them: another layout, a
+    // new mtime, the same value.
+    env.write(
+        ".obsidian/app.json",
+        "{\n  \"b\": [\n    1,\n    2\n  ],\n  \"a\": 1\n}",
+    );
+    env.write(".obsidian/snippets/x.css", "x {}\n");
+    let before = revisions(&env.mock);
+    env.mock.clear_requests();
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    assert_eq!(revisions(&env.mock), before);
+    assert!(no_doc_writes(&env.mock), "{:?}", env.mock.writes());
+    assert_eq!(e.settings_report().pushed, 0);
+}
+
+#[tokio::test]
+async fn a_concurrent_remote_change_is_taken_not_overwritten() {
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/app.json", &json!({"a": 1, "b": 1}));
+    env.engine(share()).sync_once().await.unwrap();
+    env.write(".obsidian/app.json", &pretty(&json!({"a": 2, "b": 1})));
+    // Another device changes the file after this one listed the remote and
+    // before it writes: the push must not land on top of it.
+    let chunked = chunk_file(".obsidian/app.json", br#"{"a":1,"b":3}"#, &SplitParams::default());
+    let pieces: Vec<&str> = chunked.chunks.iter().map(|(_, d)| d.as_str()).collect();
+    let children = env.mock.put_chunks(&pieces);
+    let other = hidden_entry(".obsidian/app.json", &children, 1_790_000_000_000, chunked.size, true);
+    env.mock
+        .state
+        .lock()
+        .unwrap()
+        .edit_before_get
+        .insert(id(".obsidian/app.json"), other);
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    drop(e);
+    assert!(r.not_pushed.contains_key("the remote changed; taken first"), "{r:?}");
+    // The other device's revision stands, unbranched.
+    let tree = env.mock.state.lock().unwrap().trees[&id(".obsidian/app.json")].clone();
+    assert!(tree.conflicts().is_empty());
+    assert_eq!(content_json(&env.mock, ".obsidian/app.json"), json!({"a": 1, "b": 3}));
+    // The next sync takes it (merged with the local change) and gives the merge.
+    env.engine(share()).sync_once().await.unwrap();
+    assert_eq!(env.json(".obsidian/app.json"), json!({"a": 2, "b": 3}));
+    assert_eq!(content_json(&env.mock, ".obsidian/app.json"), json!({"a": 2, "b": 3}));
+    let tree = env.mock.state.lock().unwrap().trees[&id(".obsidian/app.json")].clone();
+    assert!(tree.conflicts().is_empty());
+}
+
+#[tokio::test]
+async fn nothing_is_pushed_onto_open_conflicts() {
+    let env = Env::new().await;
+    let r1 = env.put_hidden_json(".obsidian/app.json", &json!({"a": 1}));
+    env.engine(share()).sync_once().await.unwrap();
+    // A second leaf beside the winner (two plugin devices edited at once).
+    let mut branch = env.mock.doc(&id(".obsidian/app.json")).unwrap();
+    branch["_rev"] = json!("1-0000");
+    branch["_revisions"] = json!({"start": 1, "ids": ["0000"]});
+    env.mock.state.lock().unwrap().import(branch);
+    assert_eq!(rev_of(&env.mock, ".obsidian/app.json"), r1);
+    assert_eq!(
+        env.mock.state.lock().unwrap().trees[&id(".obsidian/app.json")]
+            .conflicts()
+            .len(),
+        1
+    );
+    env.write(".obsidian/app.json", &pretty(&json!({"a": 2})));
+    let before = revisions(&env.mock);
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    assert_eq!(revisions(&env.mock), before);
+    assert_eq!(
+        e.settings_report().not_pushed.get("open conflicts on the remote"),
+        Some(&1)
+    );
+}
+
+#[tokio::test]
+async fn files_without_a_base_are_never_deleted_or_revived() {
+    let env = Env::new().await;
+    // Present on the remote, never here: nothing to delete.
+    env.put_hidden_json(".obsidian/hotkeys.json", &json!({"k": 1}));
+    // Deleted on the remote before this device met it, present here: kept
+    // here, not pushed back over the deletion.
+    env.put_hidden_json(".obsidian/graph.json", &json!({"g": 1}));
+    env.delete_hidden(".obsidian/graph.json");
+    env.write(".obsidian/graph.json", &pretty(&json!({"g": 2})));
+    let e = env.engine(Some(table(Some(Mode::Share), &["config/hotkeys.json"], &[])));
+    e.sync_once().await.unwrap();
+    assert!(env.read(".obsidian/hotkeys.json").is_none());
+    assert_eq!(
+        env.mock.doc(&id(".obsidian/hotkeys.json")).unwrap()["deleted"],
+        Value::Null
+    );
+    assert_eq!(env.mock.doc(&id(".obsidian/graph.json")).unwrap()["deleted"], true);
+    assert_eq!(env.json(".obsidian/graph.json"), json!({"g": 2}));
+    let r = e.settings_report();
+    assert_eq!((r.pushed, r.deleted), (0, 0), "{r:?}");
+    drop(e);
+    // Changed here after the deletion was taken: then it is pushed.
+    std::thread::sleep(Duration::from_millis(20));
+    env.write(".obsidian/graph.json", &pretty(&json!({"g": 3})));
+    env.engine(share()).sync_once().await.unwrap();
+    assert_eq!(content_json(&env.mock, ".obsidian/graph.json"), json!({"g": 3}));
+}
+
+#[tokio::test]
+async fn never_synced_paths_are_never_pushed_even_by_publish() {
+    let env = Env::new().await;
+    for (p, c) in [
+        (".obsidian/workspace.json", "{}"),
+        (".obsidian/workspace-mobile.json", "{}"),
+        (
+            ".obsidian/plugins/obsidian-livesync/data.json",
+            "{\"couchDB_PASSWORD\":\"x\"}",
+        ),
+        (".obsidian/plugins/obsidian-livesync/main.js", "x"),
+        (".obsidian/plugins/dv/node_modules/a.js", "x"),
+        (".obsidian/plugins/dv/.git/config", "x"),
+        (".obsidian/app.json", "{}"),
+    ] {
+        env.write(p, c);
+    }
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    assert_eq!(e.settings_report().pushed, 1);
+    drop(e);
+    let r = env.engine(share()).settings_publish(false).await.unwrap();
+    assert!(r.published.is_empty(), "{r:?}");
+    let ids: Vec<String> = revisions(&env.mock)
+        .into_keys()
+        .filter(|k| k.starts_with("i:"))
+        .collect();
+    assert_eq!(ids, vec![id(".obsidian/app.json")]);
+}
+
+#[tokio::test]
+async fn a_list_whose_projection_hides_a_plugin_is_never_pushed() {
+    let env = Env::new().await;
+    env.put_hidden_json(
+        ".obsidian/community-plugins.json",
+        &json!(["obsidian-livesync", "dataview"]),
+    );
+    env.engine(share()).sync_once().await.unwrap();
+    let before = rev_of(&env.mock, ".obsidian/community-plugins.json");
+    for local in [json!(["dataview", "calendar"]), json!(["obsidian-livesync"]), json!([])] {
+        env.write(".obsidian/community-plugins.json", &pretty(&local));
+        let e = env.engine(share());
+        e.sync_once().await.unwrap();
+        assert!(e
+            .settings_report()
+            .not_pushed
+            .keys()
+            .any(|k| k.contains("hides 1 plugin")));
+        drop(e);
+        let r = env.engine(share()).settings_publish(false).await.unwrap();
+        assert!(r.published.is_empty() && r.pushed == 0, "{r:?}");
+        assert_eq!(rev_of(&env.mock, ".obsidian/community-plugins.json"), before);
+    }
+    // Removed here: the list is never deleted remotely.
+    std::fs::remove_file(env.vault().join(".obsidian/community-plugins.json")).unwrap();
+    env.engine(share()).sync_once().await.unwrap();
+    assert_eq!(rev_of(&env.mock, ".obsidian/community-plugins.json"), before);
+
+    // A plugin off here hides it too, whatever the default mode.
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/community-plugins.json", &json!(["git", "dataview"]));
+    let t = || Some(table(Some(Mode::Share), &["plugin/git"], &["config/*"]));
+    env.engine(t()).sync_once().await.unwrap();
+    let before = rev_of(&env.mock, ".obsidian/community-plugins.json");
+    env.write(
+        ".obsidian/community-plugins.json",
+        &pretty(&json!(["dataview", "tasks"])),
+    );
+    env.engine(t()).sync_once().await.unwrap();
+    assert_eq!(rev_of(&env.mock, ".obsidian/community-plugins.json"), before);
+
+    // Hiding nothing: the list is pushed.
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/community-plugins.json", &json!(["dataview"]));
+    env.engine(share()).sync_once().await.unwrap();
+    env.write(
+        ".obsidian/community-plugins.json",
+        &pretty(&json!(["dataview", "tasks"])),
+    );
+    env.engine(share()).sync_once().await.unwrap();
+    assert_eq!(
+        content_json(&env.mock, ".obsidian/community-plugins.json"),
+        json!(["dataview", "tasks"])
+    );
+}
+
+#[tokio::test]
+async fn pull_only_never_pushes_settings() {
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/app.json", &json!({"a": 1}));
+    env.engine(share()).pull_once().await.unwrap();
+    env.write(".obsidian/app.json", &pretty(&json!({"a": 2})));
+    env.write(".obsidian/snippets/n.css", "n\n");
+    let before = revisions(&env.mock);
+    env.mock.clear_requests();
+    env.engine(share()).pull_once().await.unwrap();
+    // The pull-only daemon, with the watcher on.
+    let e = env.engine_with(share(), |c| c.watch = true);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let d = e.clone();
+    let task = tokio::spawn(async move { d.daemon_pull_only(rx).await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    env.write(".obsidian/snippets/m.css", "m\n");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    tx.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(revisions(&env.mock), before);
+    assert!(no_doc_writes(&env.mock), "{:?}", env.mock.writes());
+}
+
+#[tokio::test]
+async fn publish_replaces_the_remote_for_share_items_only() {
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/app.json", &json!({"stale": true}));
+    env.put_hidden(".obsidian/snippets/a.css", b"stale\n");
+    env.put_hidden(".obsidian/snippets/same.css", b"same\n");
+    env.put_hidden(".obsidian/snippets/remote-only.css", b"r\n");
+    env.put_hidden_json(".obsidian/hotkeys.json", &json!({"stale": true}));
+    env.write(".obsidian/app.json", &pretty(&json!({"fresh": true})));
+    env.write(".obsidian/snippets/a.css", "fresh\n");
+    env.write(".obsidian/snippets/same.css", "same\n");
+    env.write(".obsidian/snippets/b.css", "new\n");
+    env.write(".obsidian/hotkeys.json", &pretty(&json!({"fresh": true})));
+    let t = || Some(table(Some(Mode::Follow), &[], &["config/app.json", "snippet/*"]));
+    // A device that synced with every setting off (nothing taken).
+    env.engine(Some(table(Some(Mode::Off), &[], &[])))
+        .sync_once()
+        .await
+        .unwrap();
+    let before = revisions(&env.mock);
+    let r = env.engine(t()).settings_publish(true).await.unwrap();
+    assert_eq!(
+        r.published,
+        vec![
+            (".obsidian/app.json".to_string(), "replace".to_string()),
+            (".obsidian/snippets/a.css".to_string(), "replace".to_string()),
+            (".obsidian/snippets/b.css".to_string(), "create".to_string()),
+        ]
+    );
+    assert_eq!(revisions(&env.mock), before, "a dry run writes nothing");
+    let r = env.engine(t()).settings_publish(false).await.unwrap();
+    assert_eq!(r.pushed, 3, "{r:?}");
+    assert_eq!(content_json(&env.mock, ".obsidian/app.json"), json!({"fresh": true}));
+    assert_eq!(env.mock.content(&id(".obsidian/snippets/a.css")).unwrap(), b"fresh\n");
+    assert_eq!(env.mock.content(&id(".obsidian/snippets/b.css")).unwrap(), b"new\n");
+    // Follow items, the same file and remote-only files are left alone.
+    assert_eq!(
+        content_json(&env.mock, ".obsidian/hotkeys.json"),
+        json!({"stale": true})
+    );
+    assert_eq!(
+        env.mock.doc(&id(".obsidian/snippets/remote-only.css")).unwrap()["deleted"],
+        Value::Null
+    );
+    let after = revisions(&env.mock);
+    assert_eq!(
+        after[&id(".obsidian/snippets/same.css")],
+        before[&id(".obsidian/snippets/same.css")]
+    );
+    // The local files are as they were (publish takes nothing).
+    assert_eq!(env.json(".obsidian/hotkeys.json"), json!({"fresh": true}));
+}
+
+#[tokio::test]
+async fn a_json_stored_as_plain_is_updated_as_newnote() {
+    let env = Env::new().await;
+    let text = "{\"legacy\":true}";
+    let children = env.mock.put_chunks(&[text]);
+    let mut doc = hidden_entry(".obsidian/types.json", &children, 5, text.len() as u64, true);
+    doc["type"] = json!("plain");
+    doc["ctime"] = json!(1_600_000_000_000i64);
+    env.mock.put(doc);
+    env.engine(share()).sync_once().await.unwrap();
+    env.write(".obsidian/types.json", &pretty(&json!({"legacy": false})));
+    env.engine(share()).sync_once().await.unwrap();
+    let d = env.mock.doc(&id(".obsidian/types.json")).unwrap();
+    assert_eq!(d["type"], "newnote");
+    assert_eq!(d["ctime"], 1_600_000_000_000i64);
+    assert_eq!(
+        content_json(&env.mock, ".obsidian/types.json"),
+        json!({"legacy": false})
+    );
+}
+
+#[tokio::test]
+async fn mass_deletions_are_held() {
+    let env = Env::new().await;
+    for i in 0..8 {
+        env.put_hidden(&format!(".obsidian/snippets/s{i}.css"), b"s\n");
+    }
+    env.engine(share()).sync_once().await.unwrap();
+    std::fs::remove_dir_all(env.vault().join(".obsidian")).unwrap();
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    assert_eq!(e.settings_report().deleted, 0);
+    drop(e);
+    assert!(env.mock.doc(&id(".obsidian/snippets/s0.css")).unwrap()["deleted"].is_null());
+    // `.obsidian/` there, most of the files gone at once: held too.
+    for i in 0..8 {
+        env.write(&format!(".obsidian/snippets/s{i}.css"), "s\n");
+    }
+    for i in 0..7 {
+        std::fs::remove_file(env.vault().join(format!(".obsidian/snippets/s{i}.css"))).unwrap();
+    }
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!(r.deleted, 0, "{r:?}");
+    assert_eq!(r.not_pushed.get("deletion held: 7 at once"), Some(&7), "{r:?}");
+    drop(e);
+    // A few at a time: pushed.
+    for i in 2..7 {
+        env.write(&format!(".obsidian/snippets/s{i}.css"), "s\n");
+    }
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    assert_eq!(e.settings_report().deleted, 2);
+}
+
+#[tokio::test]
+async fn the_daemon_gives_settings_changes_and_the_workspace_never_wakes_it() {
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/app.json", &json!({"v": 1}));
+    let e = env.engine_with(share(), |c| c.watch = true);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let d = e.clone();
+    let task = tokio::spawn(async move { d.run(rx).await });
+    async fn until(f: impl Fn() -> bool, what: &str) {
+        for _ in 0..200 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("timed out: {what}");
+    }
+    until(|| env.read(".obsidian/app.json").is_some(), "taken").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let passes = e.settings_report().passes;
+    env.write(".obsidian/workspace.json", "{\"x\":1}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(e.settings_report().passes, passes, "the workspace woke a settings pass");
+    env.write(".obsidian/app.json", &pretty(&json!({"v": 2})));
+    let pushed = || {
+        env.mock
+            .content(&id(".obsidian/app.json"))
+            .is_some_and(|c| serde_json::from_slice::<Value>(&c).ok() == Some(json!({"v": 2})))
+    };
+    until(pushed, "pushed").await;
+    assert!(env.mock.doc(&id(".obsidian/workspace.json")).is_none());
+    tx.send(true).unwrap();
+    task.await.unwrap().unwrap();
 }

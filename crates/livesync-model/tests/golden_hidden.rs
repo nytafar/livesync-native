@@ -3,7 +3,7 @@
 //! chunks, and the deletion, as the pinned plugin stores them via commonlib.
 use livesync_model::codec::base64_decode;
 use livesync_model::doc::{classify_doc, Classified};
-use livesync_model::hidden::{hidden_deletion, hidden_doc_id, hidden_entry, hidden_kind, vault_path_of};
+use livesync_model::hidden::{hidden_deletion, hidden_doc_id, hidden_entry, hidden_kind, hidden_update, vault_path_of};
 use livesync_model::splitter::{chunk_file, SplitParams};
 use livesync_model::{path, FileKind};
 use serde_json::Value;
@@ -69,6 +69,13 @@ fn hidden_documents_match_upstream() {
             }
             other => panic!("{p}: {other:?}"),
         }
+        // An update over a stored document of the other type, with its own ctime.
+        let u = &c["update"];
+        let mut prior = doc.clone();
+        prior["type"] = u["priorType"].clone();
+        prior["ctime"] = u["priorCtime"].clone();
+        let updated = hidden_update(&prior, &children, u["mtime"].as_i64().unwrap(), chunked.size).unwrap();
+        assert_eq!(&updated, &u["doc"], "{p} ci={ci}: update");
         let del = hidden_deletion(&stored, p, now);
         assert_eq!(&del, &c["deletion"], "{p} ci={ci}: deletion");
         match classify_doc(&del) {

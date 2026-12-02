@@ -852,7 +852,7 @@ impl Engine {
         self.inner.deletes_waiting.load(Ordering::SeqCst)
     }
 
-    fn ids_case_insensitive(&self) -> bool {
+    pub(crate) fn ids_case_insensitive(&self) -> bool {
         !self.inner.runtime.lock().unwrap().case_sensitive_ids
     }
 
@@ -1795,7 +1795,11 @@ impl Engine {
 
     /// Upload the chunks the remote does not have yet. `known` are chunk IDs
     /// of the base revision (present on the remote already).
-    async fn upload_chunks(&self, chunks: &[(String, String)], known: &HashSet<String>) -> Result<(u64, u64)> {
+    pub(crate) async fn upload_chunks(
+        &self,
+        chunks: &[(String, String)],
+        known: &HashSet<String>,
+    ) -> Result<(u64, u64)> {
         let mut seen = HashSet::new();
         let fresh: Vec<&(String, String)> = chunks
             .iter()
@@ -3040,6 +3044,45 @@ impl Engine {
         added
     }
 
+    /// Watch the settings folder `start` (`.obsidian/` or below) and its
+    /// folders: never through a symlink, never `node_modules`, `.git` or a
+    /// never-synced folder (the LiveSync plugin's).
+    fn watch_settings(&self, w: &mut dyn Watcher, start: &str, watched: &mut HashSet<PathBuf>) -> usize {
+        let root = self.inner.cfg.vault.clone();
+        let mut added = 0;
+        let mut stack = vec![start.to_string()];
+        while let Some(rel) = stack.pop() {
+            let dir = root.join(&rel);
+            if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            if crate::settings::symlink_on_path(&root, &rel) {
+                continue;
+            }
+            if !watched.contains(&dir) {
+                if w.watch_dir(&dir).is_err() {
+                    continue;
+                }
+                watched.insert(dir.clone());
+                added += 1;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                let child = format!("{rel}/{name}");
+                if name == "node_modules" || name == ".git" || livesync_model::settings::never_synced(&child).is_some()
+                {
+                    continue;
+                }
+                stack.push(child);
+            }
+        }
+        added
+    }
+
     /// Watch the undecidable folder `rel` itself, not what is below it, when
     /// the folder above it is walked: an edit that fixes its unreadable
     /// ignore file is then seen at once (and runs a full pass).
@@ -3138,6 +3181,8 @@ impl Engine {
         let stopped = self.with_index(|ix| ix.get_meta(meta::SAFETY_STOP))?.is_some();
         hold.resume(self.saved_burst()?, self.saved_held()?, stopped);
         let mut queue: HashMap<String, Settling> = HashMap::new();
+        // The last change under `.obsidian/` not yet given (settings sync).
+        let mut settings_touched: Option<Instant> = None;
         let mut full_due = true;
         let mut next_rescan = Instant::now() + self.inner.cfg.rescan_interval;
         let mut retry_at: Option<Instant> = None;
@@ -3159,7 +3204,7 @@ impl Engine {
                 _ = shutdown.changed() => return Ok(total),
                 ev = rx.recv() => {
                     if let Some(ev) = ev {
-                        self.on_watch_event(ev, &root, &mut *watcher, &mut watched, &mut hints, &mut queue, &mut full_due);
+                        self.on_watch_event(ev, &root, &mut *watcher, &mut watched, &mut hints, &mut queue, &mut full_due, &mut settings_touched);
                     }
                 }
                 _ = tick.tick() => {}
@@ -3175,6 +3220,7 @@ impl Engine {
                     &mut hints,
                     &mut queue,
                     &mut full_due,
+                    &mut settings_touched,
                 );
             }
             // A flush: its paths go out now, and it is tried at once even
@@ -3204,6 +3250,10 @@ impl Engine {
             if !started {
                 let n = self.watch_tree(&mut *watcher, "", &mut watched);
                 debug!("watching {n} folders");
+                if self.settings_may_share() {
+                    let n = self.watch_settings(&mut *watcher, livesync_model::hidden::CONFIG_DIR, &mut watched);
+                    debug!("watching {n} settings folders");
+                }
                 started = true;
                 full_due = true;
             }
@@ -3237,6 +3287,14 @@ impl Engine {
             if hold.due().is_some_and(|d| Instant::now() >= d) {
                 full_due = true;
             }
+            // Settings changed here and settled: take, then give.
+            if settings_touched.is_some_and(|t| t.elapsed() >= settle) {
+                settings_touched = None;
+                if let Err(e) = self.settings_share().await {
+                    self.record_error(&e);
+                    return Err(e);
+                }
+            }
             self.set_activity(|a| a.pushing = true);
             let result = if full_due {
                 next_rescan = Instant::now() + self.inner.cfg.rescan_interval;
@@ -3247,6 +3305,11 @@ impl Engine {
                 match self.full_pass(&hints, Some(&mut hold), defer_recent).await {
                     Ok(Some((rep, deferred))) => {
                         full_due = false;
+                        // Settings are looked at with every full pass too
+                        // (start-up, rescans): what the watcher missed.
+                        if self.settings_table().is_some() {
+                            settings_touched = Some(Instant::now().checked_sub(settle).unwrap_or_else(Instant::now));
+                        }
                         self.set_activity(|a| a.full_pass_done = full_begun);
                         flushes.passed(true, !deferred.is_empty() || rep.deferred > 0);
                         for p in deferred {
@@ -3322,9 +3385,22 @@ impl Engine {
         hints: &mut RenameHints,
         queue: &mut HashMap<String, Settling>,
         full_due: &mut bool,
+        settings_touched: &mut Option<Instant>,
     ) {
         let mut note_path = |abs: &Path, watcher: &mut dyn Watcher, watched: &mut HashSet<PathBuf>| {
             let Some(rel) = rel_of(root, abs) else { return };
+            // Settings sync: `.obsidian/` wakes the settings pass only, and
+            // never for a never-synced path (the workspace files).
+            if rel == livesync_model::hidden::CONFIG_DIR || livesync_model::hidden::in_config_dir(&rel) {
+                if self.settings_may_share() && livesync_model::settings::never_synced(&rel).is_none() {
+                    let dir = std::fs::symlink_metadata(abs).is_ok_and(|m| m.is_dir());
+                    if dir && !watched.contains(abs) && !watched.is_empty() {
+                        self.watch_settings(watcher, &rel, watched);
+                    }
+                    *settings_touched = Some(Instant::now());
+                }
+                return;
+            }
             // Obsidian creates `.trash/` on its first delete; watch it then,
             // so later deletes are matched by their rename cookie.
             if rel == ".trash" && abs.is_dir() && !watched.contains(abs) && !watched.is_empty() {

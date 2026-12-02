@@ -3343,6 +3343,8 @@ impl Engine {
         let done = self.after_catch_up(&gate, &old_scope, None).await?;
         debug_assert!(done, "only a shutdown interrupts, and sync_once has none");
         let push = self.push_pass(false).await?;
+        // Settings: take, then push this device's `share` changes.
+        self.settings_share().await?;
         // Our own writes come back through the changes feed; take them in so
         // `since` is current.
         self.catch_up(start).await?;

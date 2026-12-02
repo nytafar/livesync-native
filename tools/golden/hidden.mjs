@@ -24,6 +24,8 @@ import { HashManager } from "@vrtmrz/livesync-commonlib/hashing";
 const ICHeader = "i:";
 // The plugin stamps a deletion with `new Date().getTime()`; fixed here.
 export const DELETION_NOW = 1790000000000;
+/** The ctime of the stored document an update goes over. */
+export const PRIOR_CTIME = 1700000000000;
 // The revision the stub database gives what it stores.
 const STORED_REV = "1-" + "0".repeat(32);
 
@@ -164,6 +166,28 @@ export async function generateHidden(emit, pkgDir) {
                     type: meta.datatype,
                 })
             );
+            // An update over a stored document of the other type with its own
+            // ctime, as an older plugin left it: loadBaseSaveData returns the
+            // stored entry (getDBEntry: its fields, datatype = its type), and
+            // storeInternalFileToDatabaseCore spreads it (CmdHiddenFileSync.ts
+            // 1806-1814); putDBEntry sets the type from the content blob and
+            // keeps the ctime (EntryManagerImpls.ts 342-371).
+            const priorType = doc.type === "plain" ? "newnote" : "plain";
+            const prior = { ...doc, type: priorType, ctime: PRIOR_CTIME, _rev: STORED_REV };
+            stored.set(id, prior);
+            const baseU = { ...prior, data: [], datatype: prior.type };
+            const saveU = {
+                ...baseU,
+                data: createBlob(isPlainText(path) ? new TextDecoder().decode(bytes) : bytes.buffer.slice(0)),
+                mtime: mtime + 1000,
+                size: bytes.length,
+                children: [],
+                deleted: false,
+                type: baseU.datatype,
+            };
+            const retU = await putDBEntry(host, managers, saveU);
+            if (!retU || !retU.ok) throw new Error(`putDBEntry refused the update of ${path}`);
+            const updated = stored.get(id);
             cases.push({
                 path,
                 caseInsensitive,
@@ -174,8 +198,15 @@ export async function generateHidden(emit, pkgDir) {
                 doc: JSON.parse(JSON.stringify({ ...doc, _rev: undefined })),
                 // `_rev` is the revision deleted (the stub's STORED_REV).
                 deletion,
+                // The update: over `{...doc, type: priorType, ctime: priorCtime}`.
+                update: {
+                    priorType,
+                    priorCtime: PRIOR_CTIME,
+                    mtime: mtime + 1000,
+                    doc: JSON.parse(JSON.stringify({ ...updated, _rev: undefined })),
+                },
             });
         }
     }
-    emit("hidden_docs.json", cases, { deletionNow: DELETION_NOW, storedRev: STORED_REV });
+    emit("hidden_docs.json", cases, { deletionNow: DELETION_NOW, storedRev: STORED_REV, priorCtime: PRIOR_CTIME });
 }

@@ -6,6 +6,7 @@
  },
  "deletionNow": 1790000000000,
  "storedRev": "1-00000000000000000000000000000000",
+ "priorCtime": 1700000000000,
  "cases": [
   {
    "path": ".obsidian/app.json",
@@ -40,6 +41,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:23ht4e61tzxb1"
+     ],
+     "_id": "i:.obsidian/app.json",
+     "path": "i:.obsidian/app.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 76,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -75,6 +93,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:265zqcuihfssn"
+     ],
+     "_id": "i:.obsidian/appearance.json",
+     "path": "i:.obsidian/appearance.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 92,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -110,6 +145,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:1x1mn0zr8feff"
+     ],
+     "_id": "i:.obsidian/community-plugins.json",
+     "path": "i:.obsidian/community-plugins.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 57,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -145,6 +197,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:1uxiutq4yqavo"
+     ],
+     "_id": "i:.obsidian/core-plugins.json",
+     "path": "i:.obsidian/core-plugins.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 52,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -180,6 +249,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:1x7ih5gw3yaw2"
+     ],
+     "_id": "i:.obsidian/hotkeys.json",
+     "path": "i:.obsidian/Hotkeys.JSON",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 2,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -213,6 +299,21 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [],
+     "_id": "i:.obsidian/empty.json",
+     "path": "i:.obsidian/empty.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 0,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -248,6 +349,23 @@
     "deleted": true,
     "type": "plain",
     "eden": {}
+   },
+   "update": {
+    "priorType": "newnote",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:30qwpt4lyl9fg"
+     ],
+     "_id": "i:.obsidian/snippets/wide.css",
+     "path": "i:.obsidian/snippets/wide.css",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 44,
+     "type": "plain",
+     "eden": {}
+    }
    }
   },
   {
@@ -283,6 +401,23 @@
     "deleted": true,
     "type": "plain",
     "eden": {}
+   },
+   "update": {
+    "priorType": "newnote",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:3rrp8t0xg4cjs"
+     ],
+     "_id": "i:.obsidian/snippets/æøå snippet.css",
+     "path": "i:.obsidian/snippets/Æøå snippet.css",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 13,
+     "type": "plain",
+     "eden": {}
+    }
    }
   },
   {
@@ -324,6 +459,29 @@
     "deleted": true,
     "type": "plain",
     "eden": {}
+   },
+   "update": {
+    "priorType": "newnote",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:3fw4pjypyxxrc",
+      "h:3dnmr0tlun5r8",
+      "h:3qk2baw3cj5hs",
+      "h:3kc5ioef9o7zp",
+      "h:37s2wgza8lprk",
+      "h:27a5emlu0hptz",
+      "h:3c2elftb7vyz7"
+     ],
+     "_id": "i:.obsidian/themes/minimal/theme.css",
+     "path": "i:.obsidian/themes/Minimal/theme.css",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 6800,
+     "type": "plain",
+     "eden": {}
+    }
    }
   },
   {
@@ -359,6 +517,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:2bczfs01mh773"
+     ],
+     "_id": "i:.obsidian/themes/minimal/manifest.json",
+     "path": "i:.obsidian/themes/Minimal/manifest.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 45,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -404,6 +579,33 @@
     "deleted": true,
     "type": "plain",
     "eden": {}
+   },
+   "update": {
+    "priorType": "newnote",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:fkr7r2z51boc",
+      "h:3o40hbxyrnhhg",
+      "h:3ssab77xifkbd",
+      "h:3ob8nrfd02v8j",
+      "h:1c7iz5eyhc9yk",
+      "h:156sv2j6ymq1v",
+      "h:3j0926jq8tv0c",
+      "h:2tb1k8byzjaxy",
+      "h:jof1c5ro33j",
+      "h:10tla8mzxjaw2",
+      "h:tmdjwbffn3ho"
+     ],
+     "_id": "i:.obsidian/plugins/dataview/main.js",
+     "path": "i:.obsidian/plugins/dataview/main.js",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 10500,
+     "type": "plain",
+     "eden": {}
+    }
    }
   },
   {
@@ -439,6 +641,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:1rpytam7sro2z"
+     ],
+     "_id": "i:.obsidian/plugins/dataview/manifest.json",
+     "path": "i:.obsidian/plugins/dataview/manifest.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 70,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -474,6 +693,23 @@
     "deleted": true,
     "type": "plain",
     "eden": {}
+   },
+   "update": {
+    "priorType": "newnote",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:o5hwnba42hb4"
+     ],
+     "_id": "i:.obsidian/plugins/dataview/styles.css",
+     "path": "i:.obsidian/plugins/dataview/styles.css",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 26,
+     "type": "plain",
+     "eden": {}
+    }
    }
   },
   {
@@ -509,6 +745,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:12qpdbdyfpzyf"
+     ],
+     "_id": "i:.obsidian/plugins/dataview/data.json",
+     "path": "i:.obsidian/plugins/dataview/data.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 54,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -544,6 +797,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:6wxdpdpfnj5c"
+     ],
+     "_id": "i:.obsidian/plugins/_under/data.json",
+     "path": "i:.obsidian/plugins/_under/data.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 12,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -579,6 +849,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:daok8lse492j"
+     ],
+     "_id": "i:.obsidian/icon.png",
+     "path": "i:.obsidian/icon.png",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 300,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -614,6 +901,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:1pki8ozrg68j1"
+     ],
+     "_id": "i:.obsidian/plugins/big/data.json",
+     "path": "i:.obsidian/plugins/big/data.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 97799,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -649,6 +953,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:23ht4e61tzxb1"
+     ],
+     "_id": "i:.obsidian/app.json",
+     "path": "i:.obsidian/app.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 76,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -684,6 +1005,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:265zqcuihfssn"
+     ],
+     "_id": "i:.obsidian/appearance.json",
+     "path": "i:.obsidian/appearance.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 92,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -719,6 +1057,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:1x1mn0zr8feff"
+     ],
+     "_id": "i:.obsidian/community-plugins.json",
+     "path": "i:.obsidian/community-plugins.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 57,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -754,6 +1109,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:1uxiutq4yqavo"
+     ],
+     "_id": "i:.obsidian/core-plugins.json",
+     "path": "i:.obsidian/core-plugins.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 52,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -789,6 +1161,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:1x7ih5gw3yaw2"
+     ],
+     "_id": "i:.obsidian/Hotkeys.JSON",
+     "path": "i:.obsidian/Hotkeys.JSON",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 2,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -822,6 +1211,21 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [],
+     "_id": "i:.obsidian/empty.json",
+     "path": "i:.obsidian/empty.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 0,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -857,6 +1261,23 @@
     "deleted": true,
     "type": "plain",
     "eden": {}
+   },
+   "update": {
+    "priorType": "newnote",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:30qwpt4lyl9fg"
+     ],
+     "_id": "i:.obsidian/snippets/wide.css",
+     "path": "i:.obsidian/snippets/wide.css",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 44,
+     "type": "plain",
+     "eden": {}
+    }
    }
   },
   {
@@ -892,6 +1313,23 @@
     "deleted": true,
     "type": "plain",
     "eden": {}
+   },
+   "update": {
+    "priorType": "newnote",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:3rrp8t0xg4cjs"
+     ],
+     "_id": "i:.obsidian/snippets/Æøå snippet.css",
+     "path": "i:.obsidian/snippets/Æøå snippet.css",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 13,
+     "type": "plain",
+     "eden": {}
+    }
    }
   },
   {
@@ -933,6 +1371,29 @@
     "deleted": true,
     "type": "plain",
     "eden": {}
+   },
+   "update": {
+    "priorType": "newnote",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:3fw4pjypyxxrc",
+      "h:3dnmr0tlun5r8",
+      "h:3qk2baw3cj5hs",
+      "h:3kc5ioef9o7zp",
+      "h:37s2wgza8lprk",
+      "h:27a5emlu0hptz",
+      "h:3c2elftb7vyz7"
+     ],
+     "_id": "i:.obsidian/themes/Minimal/theme.css",
+     "path": "i:.obsidian/themes/Minimal/theme.css",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 6800,
+     "type": "plain",
+     "eden": {}
+    }
    }
   },
   {
@@ -968,6 +1429,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:2bczfs01mh773"
+     ],
+     "_id": "i:.obsidian/themes/Minimal/manifest.json",
+     "path": "i:.obsidian/themes/Minimal/manifest.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 45,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -1013,6 +1491,33 @@
     "deleted": true,
     "type": "plain",
     "eden": {}
+   },
+   "update": {
+    "priorType": "newnote",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:fkr7r2z51boc",
+      "h:3o40hbxyrnhhg",
+      "h:3ssab77xifkbd",
+      "h:3ob8nrfd02v8j",
+      "h:1c7iz5eyhc9yk",
+      "h:156sv2j6ymq1v",
+      "h:3j0926jq8tv0c",
+      "h:2tb1k8byzjaxy",
+      "h:jof1c5ro33j",
+      "h:10tla8mzxjaw2",
+      "h:tmdjwbffn3ho"
+     ],
+     "_id": "i:.obsidian/plugins/dataview/main.js",
+     "path": "i:.obsidian/plugins/dataview/main.js",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 10500,
+     "type": "plain",
+     "eden": {}
+    }
    }
   },
   {
@@ -1048,6 +1553,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:1rpytam7sro2z"
+     ],
+     "_id": "i:.obsidian/plugins/dataview/manifest.json",
+     "path": "i:.obsidian/plugins/dataview/manifest.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 70,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -1083,6 +1605,23 @@
     "deleted": true,
     "type": "plain",
     "eden": {}
+   },
+   "update": {
+    "priorType": "newnote",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:o5hwnba42hb4"
+     ],
+     "_id": "i:.obsidian/plugins/dataview/styles.css",
+     "path": "i:.obsidian/plugins/dataview/styles.css",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 26,
+     "type": "plain",
+     "eden": {}
+    }
    }
   },
   {
@@ -1118,6 +1657,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:12qpdbdyfpzyf"
+     ],
+     "_id": "i:.obsidian/plugins/dataview/data.json",
+     "path": "i:.obsidian/plugins/dataview/data.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 54,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -1153,6 +1709,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:6wxdpdpfnj5c"
+     ],
+     "_id": "i:.obsidian/plugins/_under/data.json",
+     "path": "i:.obsidian/plugins/_under/data.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 12,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -1188,6 +1761,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:daok8lse492j"
+     ],
+     "_id": "i:.obsidian/icon.png",
+     "path": "i:.obsidian/icon.png",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 300,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   },
   {
@@ -1223,6 +1813,23 @@
     "deleted": true,
     "type": "newnote",
     "eden": {}
+   },
+   "update": {
+    "priorType": "plain",
+    "priorCtime": 1700000000000,
+    "mtime": 1789000001000,
+    "doc": {
+     "children": [
+      "h:1pki8ozrg68j1"
+     ],
+     "_id": "i:.obsidian/plugins/big/data.json",
+     "path": "i:.obsidian/plugins/big/data.json",
+     "ctime": 1700000000000,
+     "mtime": 1789000001000,
+     "size": 97799,
+     "type": "newnote",
+     "eden": {}
+    }
    }
   }
  ]

@@ -1,31 +1,40 @@
-//! Settings sync, the taking half: `i:` documents under `.obsidian/` applied
-//! to the local files for a vault with a settings table. Nothing under
-//! `.obsidian/` is ever pushed from here: every mode but `off` takes from the
-//! remote as `follow` does (`share` is accepted and waits for the pushing half).
+//! Settings sync: `i:` documents under `.obsidian/` applied to the local
+//! files of a vault with a settings table (taking: `follow` and `share`), and
+//! this device's changes to its `share` items pushed in the plugin's shape
+//! (giving: two-way sessions only, never from a pull-only one). `follow`
+//! never writes to the remote.
 //!
 //! The rules are pure functions elsewhere (`livesync_model::settings` for
 //! items, modes, the never-synced list and the plugin-list projection,
 //! `livesync_merge::settings` for what happens to a file); this applies them.
 //!
 //! A pass reads every `i:` document (`_all_docs` over the `i:` range) and
-//! compares each with its base: the remote content this device last applied,
-//! kept in the index. It runs after a catch-up whenever the changes feed
-//! brought an `i:` document, and once per engine (so a new or changed table
-//! is applied at the next sync).
+//! compares each with its base: the remote content this device last applied
+//! or pushed, kept in the index. Taking runs after a catch-up whenever the
+//! changes feed brought an `i:` document, and once per engine (so a new or
+//! changed table is applied at the next sync). Giving runs after the push of
+//! a two-way sync, with every full push pass of the daemon, and when a change
+//! under `.obsidian/` has settled (the watcher; never-synced paths do not wake
+//! it). A push is a child of the revision read, so a remote that moved is
+//! taken first, and nothing is pushed onto open conflicts.
 
 use crate::engine::{held_or_stop, Engine, EngineError};
-use crate::filters::IgnoreState;
 use crate::index::SettingsBase;
 
 type Result<T> = std::result::Result<T, EngineError>;
 use crate::vaultfs::{self, Expect, RemoveOutcome, WriteError};
-use livesync_merge::settings::{is_json_path, take, Action};
+use livesync_merge::settings::{give, is_json_path, same, take, Action, Give, RemoteDoc};
 use livesync_model::doc::{classify_doc, Classified};
-use livesync_model::hidden::{in_config_dir, vault_path_of, HIDDEN_PREFIX};
-use livesync_model::settings::{item_of, never_synced, project_plugin_list, Item, ItemKind, Mode, SettingsTable};
+use livesync_model::hidden::{
+    hidden_deletion, hidden_entry, hidden_update, in_config_dir, vault_path_of, CONFIG_DIR, HIDDEN_PREFIX,
+};
+use livesync_model::settings::{
+    item_of, never_synced, plugin_list_pushable, project_plugin_list, Item, ItemKind, Mode, SettingsTable,
+};
 use livesync_model::settings::{LIVESYNC_PLUGIN_ID, PLUGIN_LIST};
 use livesync_model::FileDoc;
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -53,6 +62,34 @@ pub struct SettingsReport {
     /// Files to try again at the next pass (a local edit raced the write,
     /// a chunk was missing, an I/O error).
     pub retry: u64,
+    /// Files kept out by an ignore file or the ignore regex, by what (the
+    /// file, line and pattern, or the regex rule).
+    pub ignored: BTreeMap<String, u64>,
+    /// Local files written with a merge of both sides (also in `written`).
+    pub merged: u64,
+    /// Plugins the projected `community-plugins.json` hides here.
+    pub hidden: Vec<String>,
+    /// Files pushed (changed or new).
+    pub pushed: u64,
+    /// Deletions pushed.
+    pub deleted: u64,
+    /// `share` files not pushed, by why (open conflicts, the remote moved,
+    /// a read-only plugin list, held deletions, ...).
+    pub not_pushed: BTreeMap<String, u64>,
+    /// What `publish` replaced or would replace: (path, what).
+    pub published: Vec<(String, String)>,
+}
+
+/// Whether a pass gives to the remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Giving {
+    /// Take only (pull-only, and the pull side of a two-way run).
+    No,
+    /// Take, then push this device's `share` changes.
+    Share,
+    /// `lsync settings publish`: no taking; this device's `share` files
+    /// replace the remote's.
+    Publish { dry_run: bool },
 }
 
 /// One file the pass looks at.
@@ -135,6 +172,13 @@ impl Engine {
         f(&mut self.inner.settings_report.lock().unwrap());
     }
 
+    /// An ignore file or the ignore regex keeps it out (counted by what, so
+    /// a vault whose `.gitignore` names `.obsidian/` says so).
+    fn settings_ignored(&self, path: &str, by: &str) {
+        debug!("{path}: settings not synced (ignored by {by})");
+        self.settings_count(|r| *r.ignored.entry(by.to_string()).or_default() += 1);
+    }
+
     fn settings_skip(&self, path: &str, why: &str) {
         debug!("{path}: settings not taken ({why})");
         self.settings_count(|r| *r.skipped.entry(why.to_string()).or_default() += 1);
@@ -147,7 +191,7 @@ impl Engine {
         if self.settings_table().is_none() || !self.inner.settings_owed.swap(false, Ordering::SeqCst) {
             return Ok(());
         }
-        match self.settings_pass().await {
+        match self.settings_pass(Giving::No).await {
             Ok(retry) => {
                 if retry {
                     self.owe_settings();
@@ -224,23 +268,44 @@ impl Engine {
         Ok(out)
     }
 
-    /// One pass. `Ok(true)`: some file is to be tried again.
-    async fn settings_pass(&self) -> Result<bool> {
+    /// One pass: take, then give when `giving` says so. `Ok(true)`: some
+    /// file is to be tried again.
+    async fn settings_pass(&self, giving: Giving) -> Result<bool> {
         let Some(table) = self.settings_table().cloned() else {
             return Ok(false);
         };
         let _ops = self.inner.ops.lock().await;
         self.settings_count(|r| r.passes += 1);
         let remote = self.list_hidden().await?;
+        let root = Path::new(&self.inner.vault_canon).to_path_buf();
+        let filters = self.filters();
+        filters.refresh();
+        let mut retry = false;
+        if !matches!(giving, Giving::Publish { .. }) {
+            retry |= self.settings_take(&table, &remote, &root, &filters).await?;
+        }
+        if giving != Giving::No {
+            retry |= self.settings_give(&table, &remote, &root, &filters, giving).await?;
+        }
+        Ok(retry)
+    }
+
+    /// Take from the remote. `Ok(true)`: some file is to be tried again.
+    async fn settings_take(
+        &self,
+        table: &SettingsTable,
+        remote: &BTreeMap<String, FileDoc>,
+        root: &Path,
+        filters: &crate::filters::Filters,
+    ) -> Result<bool> {
         let bases: HashMap<String, SettingsBase> = self
             .with_index(|ix| ix.settings_bases())?
             .into_iter()
             .map(|b| (b.path.clone(), b))
             .collect();
-        let root = Path::new(&self.inner.vault_canon).to_path_buf();
-        let filters = self.filters();
-        filters.refresh();
         let max = self.inner.runtime.lock().unwrap().max_size_bytes;
+        let table = table.clone();
+        let root = root.to_path_buf();
 
         let paths: BTreeSet<&String> = remote.keys().chain(bases.keys()).collect();
         let mut work: Vec<Work> = Vec::new();
@@ -254,13 +319,8 @@ impl Engine {
                 self.settings_skip(path, "off");
                 continue;
             }
-            // syncOnlyRegEx does not apply to hidden files (upstream's isTargetFile).
-            if filters.ignore_regex_hits(path) {
-                self.settings_skip(path, "ignore-regex");
-                continue;
-            }
-            if !matches!(filters.ignore_state(path), IgnoreState::Synced { .. }) {
-                self.settings_skip(path, "ignore-file");
+            if let Some(by) = filters.settings_exclusion(path) {
+                self.settings_ignored(path, &by);
                 continue;
             }
             let doc = remote.get(path).cloned();
@@ -371,6 +431,8 @@ impl Engine {
                     if !p.hidden.is_empty() {
                         debug!("settings: {path}: hiding {}", p.hidden.join(", "));
                     }
+                    let hidden = p.hidden.clone();
+                    self.settings_count(|r| r.hidden = hidden);
                     Some(p.bytes)
                 }
                 None => {
@@ -445,7 +507,10 @@ impl Engine {
                                 "taken from the remote"
                             }
                         );
-                        self.settings_count(|r| r.written += 1);
+                        self.settings_count(|r| {
+                            r.written += 1;
+                            r.merged += u64::from(t.composed);
+                        });
                         record(applied)?;
                         Ok(false)
                     }
@@ -525,4 +590,457 @@ impl Engine {
             ))),
         }
     }
+
+    /// Why this session may not push settings now, if it may not: a
+    /// pull-only session, held pushes (an owed full fetch, a resolution
+    /// after a lock), a safety stop.
+    fn settings_push_held(&self) -> Result<Option<String>> {
+        if !self.inner.may_write.load(Ordering::SeqCst) {
+            return Ok(Some("this session is pull-only".into()));
+        }
+        if let Some(why) = self.pushes_held()? {
+            return Ok(Some(why.to_string()));
+        }
+        if self
+            .with_index(|ix| ix.get_meta(crate::engine::meta_keys::SAFETY_STOP))?
+            .is_some()
+        {
+            return Ok(Some("a safety stop is in force".into()));
+        }
+        Ok(None)
+    }
+
+    fn settings_not_pushed(&self, path: &str, why: &str) {
+        debug!("settings: {path}: not pushed ({why})");
+        self.settings_count(|r| *r.not_pushed.entry(why.to_string()).or_default() += 1);
+    }
+
+    /// A two-way session: take, then push this device's `share` changes.
+    /// Errors as [`Engine::settings_if_owed`]: only a refusal is one.
+    pub(crate) async fn settings_share(&self) -> Result<()> {
+        if self.settings_table().is_none() {
+            return Ok(());
+        }
+        self.inner.settings_owed.store(false, Ordering::SeqCst);
+        match self.settings_pass(Giving::Share).await {
+            Ok(retry) => {
+                if retry {
+                    self.owe_settings();
+                }
+                Ok(())
+            }
+            Err(e @ EngineError::Refused(_)) => {
+                self.owe_settings();
+                Err(e)
+            }
+            Err(e) => {
+                self.owe_settings();
+                warn!("settings: the pass failed ({e}); it runs again with the next sync");
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether any item can be `share` here (so `.obsidian/` is watched).
+    pub(crate) fn settings_may_share(&self) -> bool {
+        self.settings_table()
+            .is_some_and(|t| t.default_mode() == Mode::Share || !t.share.is_empty())
+    }
+
+    /// `lsync settings publish`: this device's files replace the remote's for
+    /// its `share` items, without taking first (for a remote that holds stale
+    /// settings). Nothing is deleted remotely, and every other rule holds:
+    /// never-synced paths, the plugin list's, open conflicts, the revision
+    /// read. With `dry_run`, nothing is written and the report's `published`
+    /// lists what would be.
+    pub async fn settings_publish(&self, dry_run: bool) -> Result<SettingsReport> {
+        if self.settings_table().is_none() {
+            return Err(EngineError::Other(
+                "settings sync is off for this vault (it has no settings table)".into(),
+            ));
+        }
+        self.check_plugin_guard()?;
+        if !dry_run {
+            self.inner.may_write.store(true, Ordering::SeqCst);
+        }
+        self.connect_gate(false).await?;
+        if let Some(why) = self.pushes_held()? {
+            return Err(EngineError::Other(format!(
+                "not publishing: {why}; a two-way sync completes it first"
+            )));
+        }
+        *self.inner.settings_report.lock().unwrap() = SettingsReport::default();
+        self.settings_pass(Giving::Publish { dry_run }).await?;
+        Ok(self.settings_report())
+    }
+
+    /// Give to the remote (`share` items only). `Ok(true)`: to be tried again.
+    async fn settings_give(
+        &self,
+        table: &SettingsTable,
+        remote: &BTreeMap<String, FileDoc>,
+        root: &Path,
+        filters: &crate::filters::Filters,
+        giving: Giving,
+    ) -> Result<bool> {
+        let publish = matches!(giving, Giving::Publish { .. });
+        let dry_run = giving == Giving::Publish { dry_run: true };
+        if !dry_run {
+            if let Some(why) = self.settings_push_held()? {
+                debug!("settings: nothing pushed: {why}");
+                return Ok(false);
+            }
+        }
+        let bases: HashMap<String, SettingsBase> = self
+            .with_index(|ix| ix.settings_bases())?
+            .into_iter()
+            .map(|b| (b.path.clone(), b))
+            .collect();
+        let mut paths: BTreeSet<String> = local_settings_files(root).into_iter().collect();
+        paths.extend(
+            bases
+                .iter()
+                .filter(|(_, b)| b.content.is_some())
+                .map(|(p, _)| p.clone()),
+        );
+        let max = self.inner.runtime.lock().unwrap().max_size_bytes;
+        let mut retry = false;
+        let mut plans: Vec<Plan> = Vec::new();
+        for path in &paths {
+            let Some(item) = item_of(path) else { continue };
+            if never_synced(path).is_some() || table.mode_of(&item) != Mode::Share {
+                continue;
+            }
+            let known = remote.contains_key(path) || bases.contains_key(path);
+            if let Some(by) = filters.settings_exclusion(path) {
+                if !known {
+                    self.settings_ignored(path, &by);
+                }
+                continue;
+            }
+            if symlink_on_path(root, path) {
+                self.settings_not_pushed(path, "a symlink here");
+                continue;
+            }
+            let local = match read_local(root, path) {
+                Local::File(b) => {
+                    let mtime = std::fs::symlink_metadata(root.join(path))
+                        .map(|m| crate::push::mtime_ms(&m))
+                        .unwrap_or(0);
+                    Some((b, mtime))
+                }
+                Local::Absent => None,
+                Local::Other(why) => {
+                    self.settings_not_pushed(path, &why);
+                    continue;
+                }
+            };
+            if let (Some(m), Some((b, _))) = (max, &local) {
+                if b.len() as u64 > m {
+                    self.settings_not_pushed(path, "over the size limit");
+                    continue;
+                }
+            }
+            let doc = remote.get(path);
+            let base = bases.get(path);
+            let json = is_json_path(path);
+            let action = if publish {
+                if local.is_none() {
+                    continue; // publish never deletes
+                }
+                Give::Push
+            } else {
+                let state = match (doc, base) {
+                    (None, None) => RemoteDoc::None,
+                    // The remote document went away after the base: taken first.
+                    (None, Some(_)) => {
+                        retry = true;
+                        self.settings_not_pushed(path, "the remote changed; taken first");
+                        continue;
+                    }
+                    (Some(d), Some(b)) if b.rev == d.rev && b.doc_id == d.id => {
+                        if d.deleted {
+                            RemoteDoc::Deleted { seen_ms: b.seen_ms }
+                        } else {
+                            RemoteDoc::Live
+                        }
+                    }
+                    // A deletion this device never took: a local file is not
+                    // pushed over it (it may be what the deletion removed).
+                    (Some(d), None) if d.deleted => RemoteDoc::Deleted { seen_ms: i64::MAX },
+                    (Some(_), _) => {
+                        retry = true;
+                        self.settings_not_pushed(path, "the remote changed; taken first");
+                        continue;
+                    }
+                };
+                let base_content = match state {
+                    RemoteDoc::Live => base.and_then(|b| b.content.as_deref()),
+                    _ => None,
+                };
+                give(
+                    base_content,
+                    local.as_ref().map(|(b, m)| (b.as_slice(), *m)),
+                    state,
+                    json,
+                )
+            };
+            if action == Give::Nothing {
+                continue;
+            }
+            plans.push(Plan {
+                path: path.clone(),
+                doc: doc.cloned(),
+                action,
+                local,
+                remote_raw: base
+                    .filter(|b| doc.is_some_and(|d| b.rev == d.rev))
+                    .and_then(|b| b.remote.clone()),
+            });
+        }
+        if plans.is_empty() {
+            return Ok(retry);
+        }
+
+        // Publishing compares with the remote's current content (it took nothing first).
+        if publish {
+            let mut wanted = Vec::new();
+            for p in &plans {
+                if let Some(d) = p.doc.as_ref().filter(|d| !d.deleted && p.remote_raw.is_none()) {
+                    let per = if d.children.is_empty() {
+                        0
+                    } else {
+                        d.size * 4 / 3 / d.children.len() as u64 + 64
+                    };
+                    wanted.extend(
+                        d.children
+                            .iter()
+                            .filter(|c| !d.eden.contains_key(*c))
+                            .map(|c| (c.clone(), per)),
+                    );
+                }
+            }
+            let chunks = self.fetch_chunks(wanted).await?;
+            let mut kept = Vec::new();
+            for mut p in plans {
+                if let Some(d) = p.doc.as_ref().filter(|d| !d.deleted) {
+                    if p.remote_raw.is_none() {
+                        match self.assemble(d, &chunks) {
+                            Ok(b) => p.remote_raw = Some(b),
+                            Err(why) => {
+                                self.settings_not_pushed(
+                                    &p.path,
+                                    &format!("the remote version cannot be read ({why})"),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    let (l, _) = p.local.as_ref().expect("publish plans a local file");
+                    if p.remote_raw
+                        .as_deref()
+                        .is_some_and(|r| same(l, r, is_json_path(&p.path)))
+                    {
+                        continue; // the same already
+                    }
+                } else {
+                    p.remote_raw = None;
+                }
+                kept.push(p);
+            }
+            plans = kept;
+        }
+
+        // The plugin list: pushed only when the projection hides nothing,
+        // and never deleted remotely.
+        let hides = projection_hides(table);
+        plans.retain(|p| {
+            if p.path != PLUGIN_LIST {
+                return true;
+            }
+            let verdict = match (&p.action, &p.local) {
+                (Give::Push, Some((l, _))) => plugin_list_pushable(p.remote_raw.as_deref(), l, &hides),
+                _ => Err("the plugin list is never deleted remotely".to_string()),
+            };
+            match verdict {
+                Ok(()) => true,
+                Err(why) => {
+                    self.settings_not_pushed(&p.path, &why);
+                    false
+                }
+            }
+        });
+
+        // Deletions: none when `.obsidian/` itself is gone, none when many go at once.
+        let deletions = plans.iter().filter(|p| p.action == Give::Delete).count();
+        if deletions > 0 {
+            let shared = bases.values().filter(|b| b.content.is_some()).count();
+            let why = if !root.join(CONFIG_DIR).is_dir() {
+                Some(format!("deletion held: {CONFIG_DIR}/ is missing here"))
+            } else if deletions > 5 && deletions * 2 > shared {
+                Some(format!("deletion held: {deletions} at once"))
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                warn!("settings: {deletions} deletion(s) not pushed: {why}");
+                for p in plans.iter().filter(|p| p.action == Give::Delete) {
+                    self.settings_not_pushed(&p.path, &why);
+                }
+                plans.retain(|p| p.action != Give::Delete);
+            }
+        }
+
+        for p in plans {
+            retry |= self.settings_push_one(p, dry_run).await?;
+        }
+        Ok(retry)
+    }
+
+    /// Push one planned file: against the revision read, never onto open
+    /// conflicts. `Ok(true)`: to be tried again.
+    async fn settings_push_one(&self, p: Plan, dry_run: bool) -> Result<bool> {
+        let ci = self.ids_case_insensitive();
+        let id = match &p.doc {
+            Some(d) => d.id.clone(),
+            None => livesync_model::hidden::hidden_doc_id(&p.path, ci),
+        };
+        let expect = p.doc.as_ref().map(|d| d.rev.clone());
+        let current = match self.inner.couch.fetch_doc(&id, true).await? {
+            livesync_remote::DocFetch::Found(v) => Some(v),
+            _ => None,
+        };
+        let current_rev = current.as_ref().and_then(|v| v["_rev"].as_str()).map(str::to_string);
+        if current_rev != expect {
+            self.settings_not_pushed(&p.path, "the remote changed; taken first");
+            self.owe_settings();
+            return Ok(true);
+        }
+        if current
+            .as_ref()
+            .and_then(|v| v.get("_conflicts"))
+            .and_then(Value::as_array)
+            .is_some_and(|c| !c.is_empty())
+        {
+            warn!(
+                "settings: {}: the remote document has open conflicts; not pushed (resolve them on a plugin device)",
+                p.path
+            );
+            self.settings_not_pushed(&p.path, "open conflicts on the remote");
+            return Ok(false);
+        }
+        if dry_run {
+            let what = match (&p.action, &current) {
+                (Give::Delete, _) => "delete",
+                (_, Some(v)) if !v.get("deleted").and_then(Value::as_bool).unwrap_or(false) => "replace",
+                _ => "create",
+            };
+            self.settings_count(|r| r.published.push((p.path.clone(), what.to_string())));
+            return Ok(false);
+        }
+        let now = vaultfs::now_ms();
+        let (doc, pushed) = match (&p.action, &p.local) {
+            (Give::Push, Some((bytes, mtime))) => {
+                let (split, ids) = {
+                    let rt = self.inner.runtime.lock().unwrap();
+                    (rt.split, rt.chunk_ids.clone())
+                };
+                let chunked = {
+                    let (path, bytes) = (p.path.clone(), bytes.clone());
+                    tokio::task::spawn_blocking(move || {
+                        livesync_model::splitter::chunk_file_with(&path, &bytes, &split, &ids)
+                    })
+                    .await
+                    .map_err(EngineError::other)?
+                };
+                if chunked.lossy {
+                    self.settings_not_pushed(&p.path, "not valid UTF-8");
+                    return Ok(false);
+                }
+                self.upload_chunks(&chunked.chunks, &Default::default()).await?;
+                let children: Vec<String> = chunked.chunks.iter().map(|(c, _)| c.clone()).collect();
+                let mut d = match &current {
+                    Some(v) => hidden_update(v, &children, *mtime, chunked.size)
+                        .ok_or_else(|| EngineError::Other(format!("{id}: the stored document has no hidden path")))?,
+                    None => hidden_entry(&p.path, &children, *mtime, chunked.size, ci),
+                };
+                if let Some(r) = &current_rev {
+                    d["_rev"] = json!(r);
+                }
+                (d, Some(bytes.clone()))
+            }
+            (Give::Delete, _) => {
+                let Some(v) = &current else { return Ok(false) };
+                let vp = v["path"]
+                    .as_str()
+                    .and_then(vault_path_of)
+                    .unwrap_or(&p.path)
+                    .to_string();
+                (hidden_deletion(v, &vp, now), None)
+            }
+            _ => return Ok(false),
+        };
+        match self.inner.couch.put_doc(&doc).await? {
+            livesync_remote::PutOutcome::Saved { rev } => {
+                let b = SettingsBase {
+                    path: p.path.clone(),
+                    doc_id: id,
+                    rev: rev.clone(),
+                    remote: pushed.clone(),
+                    content: pushed.clone(),
+                    seen_ms: now,
+                };
+                self.with_index(|ix| ix.set_settings_base(&b))?;
+                if pushed.is_some() {
+                    info!("settings: {}: pushed ({rev})", p.path);
+                    self.settings_count(|r| r.pushed += 1);
+                } else {
+                    info!("settings: {}: deletion pushed ({rev})", p.path);
+                    self.settings_count(|r| r.deleted += 1);
+                }
+                Ok(false)
+            }
+            livesync_remote::PutOutcome::Conflict => {
+                self.settings_not_pushed(&p.path, "the remote changed; taken first");
+                self.owe_settings();
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// A file the give step pushes.
+struct Plan {
+    path: String,
+    /// The remote document as listed (`None`: none).
+    doc: Option<FileDoc>,
+    action: Give,
+    /// The local bytes and mtime (`None`: gone here).
+    local: Option<(Vec<u8>, i64)>,
+    /// The remote content at the listed revision, when known.
+    remote_raw: Option<Vec<u8>>,
+}
+
+/// Regular files under `.obsidian/`, by vault path. Symlinks are not
+/// followed, and `node_modules` and `.git` folders are not entered.
+pub fn local_settings_files(vault: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(vault.join(CONFIG_DIR), CONFIG_DIR.to_string())];
+    while let Some((dir, rel)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let child = format!("{rel}/{name}");
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if name != "node_modules" && name != ".git" {
+                    stack.push((e.path(), child));
+                }
+            } else if ft.is_file() {
+                out.push(child);
+            }
+        }
+    }
+    out.sort();
+    out
 }

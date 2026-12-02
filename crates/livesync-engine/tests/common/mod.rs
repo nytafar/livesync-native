@@ -136,6 +136,10 @@ pub struct MockState {
     pub ids: ChunkIdScheme,
     /// Writes the guard refused, with why.
     pub violations: Vec<String>,
+    /// Another client's edit, stored on top of the winner just before the
+    /// next plain `GET` of that document (a change between a client's
+    /// listing and its write).
+    pub edit_before_get: HashMap<String, Value>,
 }
 
 /// Fails the test when the last handle on a mock goes and the write guard
@@ -323,7 +327,7 @@ impl MockState {
     }
 
     /// A `new_edits:false` import: the revision path from `_revisions`.
-    fn import(&mut self, mut doc: Value) {
+    pub fn import(&mut self, mut doc: Value) {
         let id = doc["_id"].as_str().unwrap().to_string();
         let rev = doc["_rev"].as_str().unwrap().to_string();
         let revs = doc.get("_revisions").cloned();
@@ -751,7 +755,20 @@ async fn db_info(State((st, _)): S) -> Response {
 
 async fn get_doc(State((st, _)): S, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     record(&st, "GET", &format!("/db/{id}"));
-    let s = st.lock().unwrap();
+    let mut s = st.lock().unwrap();
+    if !q.contains_key("rev") {
+        if let Some(mut edit) = s.edit_before_get.remove(&id) {
+            match s.trees.get(&id).and_then(Tree::winner) {
+                Some(w) => edit["_rev"] = json!(w),
+                None => {
+                    if let Some(o) = edit.as_object_mut() {
+                        o.remove("_rev");
+                    }
+                }
+            }
+            let _ = s.write(edit);
+        }
+    }
     if let Some(rev) = q.get("rev") {
         let Some(node) = s.trees.get(&id).and_then(|t| t.revs.get(rev)) else {
             return not_found("missing");
