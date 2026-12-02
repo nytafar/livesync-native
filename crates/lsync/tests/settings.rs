@@ -1,7 +1,7 @@
 //! `lsync settings` through the binary, on the engine's mock CouchDB: a
-//! vault imported from the plugin's file turns settings sync on and takes
-//! with `lsync sync`, pushing nothing while it follows. The plugin's own data
-//! (its credentials) is never pushed.
+//! vault imported from the plugin's file turns settings sync on, takes and
+//! gives with `lsync sync`, and publishes. The plugin's own data (its
+//! credentials) is never pushed.
 
 #[path = "../../livesync-engine/tests/common/mod.rs"]
 mod common;
@@ -129,6 +129,30 @@ async fn settings_sync_through_the_cli() {
     assert_eq!(remote_json(&mock, ".obsidian/app.json"), json!({"theme": "dark"}));
     assert_eq!(hidden_ids(&mock).len(), 2);
 
+    // Snippets shared: the new one is pushed, the follow override is not.
+    m.ok(&["--vault", "notes", "settings", "set", "share", "snippet/*"]);
+    m.ok(&["--vault", "notes", "sync"]);
+    assert_eq!(
+        mock.content(&hidden_doc_id(".obsidian/snippets/mine.css", true))
+            .unwrap(),
+        b"mine {}\n"
+    );
+    assert_eq!(remote_json(&mock, ".obsidian/app.json"), json!({"theme": "dark"}));
+
+    // Publish app.json: the dry run lists it, the real one replaces it.
+    m.ok(&["--vault", "notes", "settings", "set", "share", "config/app.json"]);
+    let out = m.ok(&["--vault", "notes", "settings", "publish", "--dry-run"]);
+    assert!(out.contains("replace  .obsidian/app.json"), "{out}");
+    assert_eq!(remote_json(&mock, ".obsidian/app.json"), json!({"theme": "dark"}));
+    let out = m.ok(&["--vault", "notes", "settings", "publish"]);
+    assert!(out.contains("published 1 file(s)"), "{out}");
+    assert_eq!(remote_json(&mock, ".obsidian/app.json"), json!({"theme": "light"}));
+
     // The plugin's data, with its credentials, never left this machine.
     assert!(hidden_ids(&mock).iter().all(|id| !id.contains("obsidian-livesync")));
+    // A pull-only vault refuses to publish.
+    m.ok(&["vault", "edit", "notes", "--mode", "pull-only"]);
+    let (code, _, err) = m.code(&["--vault", "notes", "settings", "publish"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("pull-only"), "{err}");
 }

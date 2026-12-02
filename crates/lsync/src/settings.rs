@@ -35,6 +35,19 @@ pub enum SettingsCmd {
         mode: String,
         patterns: Vec<String>,
     },
+    /// Replace the server's settings with this device's for its share items
+    /// (for a server holding stale settings): every share file here that
+    /// differs from the server's is pushed, without taking first. Nothing is
+    /// deleted on the server, and never-synced paths, a plugin list that
+    /// hides plugins here and documents with open conflicts are left alone.
+    /// Run it with --dry-run first: it lists what would be replaced
+    Publish {
+        /// List what would be replaced or created; write nothing
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// One item as `ls` shows it.
@@ -202,9 +215,10 @@ fn vault_name(sel: &Selected) -> Result<&str> {
     }
 }
 
-pub fn run(ctx: &Setup, sel: &Selected, cmd: SettingsCmd) -> Result<u8> {
+pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: SettingsCmd) -> Result<u8> {
     let name = vault_name(sel)?.to_string();
     match cmd {
+        SettingsCmd::Publish { dry_run, json } => publish(ctx, sel, cfg, &name, dry_run, json),
         SettingsCmd::Set { mode, patterns } => {
             let mode = Mode::parse(&mode).map_err(|e| anyhow!(e))?;
             for (i, p) in patterns.iter().enumerate() {
@@ -283,6 +297,59 @@ pub fn run(ctx: &Setup, sel: &Selected, cmd: SettingsCmd) -> Result<u8> {
             Ok(0)
         }
     }
+}
+
+fn publish(
+    ctx: &Setup,
+    sel: &Selected,
+    cfg: &crate::config::FileConfig,
+    name: &str,
+    dry_run: bool,
+    json: bool,
+) -> Result<u8> {
+    if sel.settings.is_none() {
+        bail!("settings sync is off for vault {name} (turn it on with `lsync settings set follow`)");
+    }
+    if !dry_run {
+        crate::two_way_allowed(sel, "settings publish")?;
+    }
+    if let Some((client, vault, _)) = crate::routed(sel, cfg, &ctx.dirs, "settings publish")? {
+        bail!(
+            "vault {vault} is run by the lsync service (socket {}); publish needs the vault to itself, so stop the service, or disable the vault (`lsync vault disable {vault}`), first",
+            client.path().display()
+        );
+    }
+    let engine = crate::engine_for(sel, cfg, &ctx.dirs, &crate::PushOpts::default())?;
+    let r = crate::rt()?.block_on(engine.settings_publish(dry_run))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+        return Ok(0);
+    }
+    if dry_run {
+        if r.published.is_empty() {
+            println!("nothing to publish: the server has this device's share files already");
+        } else {
+            println!(
+                "would publish {} file(s) from this device to the server:",
+                r.published.len()
+            );
+            for (p, what) in &r.published {
+                println!("  {what:<8} {p}");
+            }
+            println!("run `lsync settings publish` without --dry-run to write them");
+        }
+    } else if r.pushed == 0 {
+        println!("nothing published: the server has this device's share files already");
+    } else {
+        println!("published {} file(s) to the server", r.pushed);
+    }
+    for (why, n) in &r.not_pushed {
+        println!("  not published ({n}): {why}");
+    }
+    for (by, n) in &r.ignored {
+        println!("  ignored ({n}): by {by}");
+    }
+    Ok(0)
 }
 
 #[cfg(test)]

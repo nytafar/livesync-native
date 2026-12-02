@@ -459,7 +459,7 @@ fn run(cli: Cli, matches: &clap::ArgMatches) -> Result<u8> {
     let cfg = config::merged(sel.file.clone(), &overrides);
 
     match cmd {
-        Cmd::Settings { cmd } => settings::run(&ctx, &sel, cmd),
+        Cmd::Settings { cmd } => settings::run(&ctx, &sel, &cfg, cmd),
         Cmd::Configure { password_stdin } => {
             let password = if password_stdin {
                 Some(prompt::from_stdin()?)
