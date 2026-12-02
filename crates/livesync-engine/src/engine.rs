@@ -305,6 +305,9 @@ pub struct EngineConfig {
     /// How this front-end sets a passphrase, for the refusal when an
     /// encrypted database has none ([`PASSPHRASE_HOW_CLI`] by default).
     pub passphrase_how: String,
+    /// Settings sync (`.obsidian/`): the vault's settings table. `None`: off,
+    /// and `.obsidian/` is left alone as ever.
+    pub settings: Option<livesync_model::settings::SettingsTable>,
 }
 
 /// Ends the reason of a remote document held because it cannot be
@@ -469,6 +472,7 @@ impl EngineConfig {
             passphrase: None,
             accept_unencrypted_content: false,
             passphrase_how: PASSPHRASE_HOW_CLI.to_string(),
+            settings: None,
         }
     }
 }

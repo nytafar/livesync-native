@@ -351,6 +351,51 @@ impl ConfigFile {
         Ok(())
     }
 
+    /// Set (`Some`) or remove (`None`) one key of a table inside an account
+    /// or vault (`[vault.NAME.settings]`), making the table when it is new.
+    /// Replaced values keep their comments, as with [`ConfigFile::set`].
+    pub fn set_in(
+        &mut self,
+        kind: &str,
+        name: &str,
+        table: &str,
+        key: &str,
+        value: Option<toml_edit::Value>,
+    ) -> Result<(), String> {
+        let t = self
+            .entry(kind, name)
+            .ok_or_else(|| format!("there is no {kind} named {name:?}"))?;
+        if !t.contains_key(table) {
+            if value.is_none() {
+                return Ok(());
+            }
+            let mut sub = Table::new();
+            sub.set_implicit(false);
+            t.insert(table, Item::Table(sub));
+        }
+        let sub = t
+            .get_mut(table)
+            .and_then(|i| i.as_table_mut())
+            .ok_or_else(|| format!("[{kind}.{name}] has {table} as a value, not a table"))?;
+        match value {
+            None => {
+                sub.remove(key);
+            }
+            Some(mut v) => match sub.get_mut(key) {
+                Some(slot) => {
+                    if let Some(old) = slot.as_value() {
+                        *v.decor_mut() = old.decor().clone();
+                    }
+                    *slot = Item::Value(v);
+                }
+                None => {
+                    sub.insert(key, Item::Value(v));
+                }
+            },
+        }
+        Ok(())
+    }
+
     /// Remove an account or vault. The comment block right above its header
     /// goes with it; comments set off from it by a blank line (the file's
     /// header, the migration note, a note on a group of entries) stay,
@@ -617,6 +662,55 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("exclude = [\"Archive\"]"), "{text}");
+    }
+
+    #[test]
+    fn a_settings_table_is_made_edited_and_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let dirs = dirs(d.path());
+        let path = dirs.config_file();
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        let before = "[account.home]\nurl = \"https://couch.example.net\"\n\n[vault.notes]\naccount = \"home\"\ndatabase = \"notes\"\nfolder = \"/srv/notes\"\n\n[vault.work]\naccount = \"home\"\ndatabase = \"work\"\nfolder = \"/srv/work\"\n";
+        std::fs::write(&path, before).unwrap();
+        let mut f = ConfigFile::open(&path).unwrap();
+        // Removing from a table that is not there is nothing.
+        f.set_in("vault", "notes", "settings", "off", None).unwrap();
+        assert_eq!(f.text(), before);
+        f.set_in("vault", "notes", "settings", "mode", Some("follow".into()))
+            .unwrap();
+        f.set_in(
+            "vault",
+            "notes",
+            "settings",
+            "off",
+            Some(string_array(&["plugin/git".into()])),
+        )
+        .unwrap();
+        let cfg = f.save(&dirs).unwrap();
+        let t = cfg.vault["notes"].settings.clone().unwrap();
+        assert_eq!(t.mode, Some(livesync_model::settings::Mode::Follow));
+        assert_eq!(t.off, vec!["plugin/git".to_string()]);
+        assert!(cfg.vault["work"].settings.is_none());
+        let text = f.text();
+        assert!(
+            text.contains("[vault.notes.settings]\nmode = \"follow\"\noff = [\"plugin/git\"]\n"),
+            "{text}"
+        );
+        f.set_in("vault", "notes", "settings", "off", None).unwrap();
+        f.set("vault", "notes", "settings", None).unwrap();
+        let cfg = f.save(&dirs).unwrap();
+        assert!(cfg.vault["notes"].settings.is_none());
+        assert!(!f.text().contains("settings"), "{}", f.text());
+        // A bad pattern is refused when the file is checked.
+        f.set_in(
+            "vault",
+            "work",
+            "settings",
+            "share",
+            Some(string_array(&["git".into()])),
+        )
+        .unwrap();
+        assert!(f.save(&dirs).is_err());
     }
 
     #[test]

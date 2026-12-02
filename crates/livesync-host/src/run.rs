@@ -22,6 +22,8 @@ pub struct WhatSyncs {
     /// Dot-folders and dot-files that sync after all.
     pub sync_dot_paths: Vec<String>,
     pub trash: TrashMode,
+    /// Settings sync's table (`None`: off; `.obsidian/` is left alone).
+    pub settings: Option<livesync_model::settings::SettingsTable>,
 }
 
 impl Default for WhatSyncs {
@@ -32,6 +34,7 @@ impl Default for WhatSyncs {
             sync_only_regex: String::new(),
             sync_dot_paths: vec![],
             trash: TrashMode::Vault,
+            settings: None,
         }
     }
 }
@@ -305,6 +308,7 @@ impl RunConfig {
         ec.sync_only_regex = Some(w.sync_only_regex.clone()).filter(|s| !s.trim().is_empty());
         ec.sync_dot_paths = w.sync_dot_paths.clone();
         ec.trash = w.trash;
+        ec.settings = w.settings.clone();
         if let Some(c) = self.concurrency {
             ec.concurrency = c.max(1);
         }

@@ -10,6 +10,7 @@ pub mod ignore;
 pub mod milestone;
 pub mod path;
 pub mod scope;
+pub mod settings;
 pub mod splitter;
 pub mod upstream;
 

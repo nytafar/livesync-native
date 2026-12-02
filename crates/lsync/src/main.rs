@@ -14,6 +14,7 @@ mod route;
 mod sdnotify;
 mod serve;
 mod service;
+mod settings;
 mod unit;
 
 use anyhow::{bail, Context, Result};
@@ -242,6 +243,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: manage::VaultCmd,
     },
+    /// Settings sync: the vault's .obsidian/ items, taken from the server by
+    /// the table in [vault.NAME.settings] (needs a vault in lsync.toml)
+    Settings {
+        #[command(subcommand)]
+        cmd: settings::SettingsCmd,
+    },
     /// Turn the LiveSync plugin's data.json or the official CLI's
     /// settings.json into an account and a vault in lsync.toml (the
     /// password into the secret store). Settings lsync cannot honour stop
@@ -452,6 +459,7 @@ fn run(cli: Cli, matches: &clap::ArgMatches) -> Result<u8> {
     let cfg = config::merged(sel.file.clone(), &overrides);
 
     match cmd {
+        Cmd::Settings { cmd } => settings::run(&ctx, &sel, cmd),
         Cmd::Configure { password_stdin } => {
             let password = if password_stdin {
                 Some(prompt::from_stdin()?)

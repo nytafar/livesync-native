@@ -1,0 +1,435 @@
+//! Settings sync (`.obsidian/`): which item a file belongs to, the mode a
+//! vault's settings table gives an item, the paths that never sync, and the
+//! projection of `community-plugins.json`. Pure rules; the engine applies them.
+//!
+//! The item names follow upstream's Customisation Sync categories.
+
+use serde::{Deserialize, Serialize};
+
+use crate::hidden::CONFIG_DIR;
+
+/// What kind of thing in `.obsidian/` an item is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ItemKind {
+    /// A file directly in `.obsidian/`.
+    Config,
+    /// `.obsidian/snippets/<file>`.
+    Snippet,
+    /// `.obsidian/themes/<name>/**`.
+    Theme,
+    /// `.obsidian/plugins/<id>/**` except `data.json`.
+    Plugin,
+    /// `.obsidian/plugins/<id>/data.json`.
+    PluginData,
+    /// Anything else, by its first path segment.
+    Other,
+}
+
+impl ItemKind {
+    pub const ALL: [ItemKind; 6] = [
+        ItemKind::Config,
+        ItemKind::Snippet,
+        ItemKind::Theme,
+        ItemKind::Plugin,
+        ItemKind::PluginData,
+        ItemKind::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemKind::Config => "config",
+            ItemKind::Snippet => "snippet",
+            ItemKind::Theme => "theme",
+            ItemKind::Plugin => "plugin",
+            ItemKind::PluginData => "plugin-data",
+            ItemKind::Other => "other",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ItemKind> {
+        ItemKind::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
+/// One item: a kind and a name (`plugin/dataview`, `config/app.json`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Item {
+    pub kind: ItemKind,
+    pub name: String,
+}
+
+impl std::fmt::Display for Item {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.kind.as_str(), self.name)
+    }
+}
+
+/// The item a vault path under `.obsidian/` belongs to; `None` for any other
+/// path (and for `.obsidian` itself).
+pub fn item_of(vault_path: &str) -> Option<Item> {
+    let rest = vault_path.strip_prefix(CONFIG_DIR)?.strip_prefix('/')?;
+    let segs: Vec<&str> = rest.split('/').collect();
+    if segs.iter().any(|s| s.is_empty()) {
+        return None;
+    }
+    let item = |kind, name: &str| {
+        Some(Item {
+            kind,
+            name: name.to_string(),
+        })
+    };
+    match segs.as_slice() {
+        [file] => item(ItemKind::Config, file),
+        ["snippets", file] => item(ItemKind::Snippet, file),
+        // A theme is its folder; a file directly in `themes/` (as old
+        // Obsidian versions kept them) is a theme of its own name.
+        ["themes", name, ..] => item(ItemKind::Theme, name),
+        ["plugins", id, "data.json"] => item(ItemKind::PluginData, id),
+        ["plugins", id, _, ..] => item(ItemKind::Plugin, id),
+        [first, ..] => item(ItemKind::Other, first),
+        [] => None,
+    }
+}
+
+/// The plugin that must never sync: its folder holds the credentials, and an
+/// lsync device must not run it.
+pub const LIVESYNC_PLUGIN_ID: &str = "obsidian-livesync";
+
+/// The enabled plugins, one list for every device: projected (see
+/// [`project_plugin_list`]).
+pub const PLUGIN_LIST: &str = ".obsidian/community-plugins.json";
+
+/// Why a path never syncs, whatever the table says; `None` when it may.
+/// Symlinks are the engine's to find (a local property, not the path's).
+pub fn never_synced(vault_path: &str) -> Option<&'static str> {
+    if vault_path.split('/').any(|s| s == "node_modules" || s == ".git") {
+        return Some("a node_modules or .git folder");
+    }
+    let item = item_of(vault_path)?;
+    match (item.kind, item.name.as_str()) {
+        (ItemKind::Plugin | ItemKind::PluginData, LIVESYNC_PLUGIN_ID) => {
+            Some("the LiveSync plugin (its settings hold credentials)")
+        }
+        (ItemKind::Config, "workspace.json" | "workspace-mobile.json") => Some("the workspace layout of this device"),
+        _ => None,
+    }
+}
+
+/// An item's mode on a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Never read, written or pushed here.
+    Off,
+    /// Taken from the remote; nothing from this device is pushed.
+    Follow,
+    /// Two-way.
+    Share,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::Follow => "follow",
+            Mode::Share => "share",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Mode, String> {
+        match s {
+            "off" => Ok(Mode::Off),
+            "follow" => Ok(Mode::Follow),
+            "share" => Ok(Mode::Share),
+            _ => Err("unknown mode (use off, follow or share)".into()),
+        }
+    }
+}
+
+/// `[vault.<name>.settings]`: the default mode and the item patterns of each
+/// mode. Kept in the device's own config, never on the server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsTable {
+    /// The mode of items no list names (default `follow`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub share: Vec<String>,
+}
+
+/// Check one item pattern: `<kind>/<name>`, where the kind is one of the
+/// item kinds and `*` in the name matches within a name. The error says
+/// what is wrong, not what the pattern holds.
+pub fn check_pattern(p: &str) -> Result<(), String> {
+    let Some((kind, name)) = p.split_once('/') else {
+        return Err(
+            "an item pattern is <kind>/<name> (kinds: config, snippet, theme, plugin, plugin-data, other)".into(),
+        );
+    };
+    if ItemKind::parse(kind).is_none() {
+        return Err("unknown item kind (use config, snippet, theme, plugin, plugin-data or other)".into());
+    }
+    if name.is_empty() || name.contains('/') {
+        return Err("an item pattern names one item: <kind>/<name>, the name without '/'".into());
+    }
+    Ok(())
+}
+
+/// Whether `pattern` (checked) names `item`. `*` matches any run of
+/// characters within the name (never the kind).
+pub fn pattern_matches(pattern: &str, item: &Item) -> bool {
+    let Some((kind, name)) = pattern.split_once('/') else {
+        return false;
+    };
+    ItemKind::parse(kind) == Some(item.kind) && glob(name.as_bytes(), item.name.as_bytes())
+}
+
+fn glob(p: &[u8], s: &[u8]) -> bool {
+    // Iterative `*` matching with backtracking to the last star.
+    let (mut pi, mut si) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while si < s.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            mark = si;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == s[si] {
+            pi += 1;
+            si += 1;
+        } else if let Some(st) = star {
+            pi = st + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == b'*')
+}
+
+impl SettingsTable {
+    /// The mode of items no list names.
+    pub fn default_mode(&self) -> Mode {
+        self.mode.unwrap_or(Mode::Follow)
+    }
+
+    /// Every pattern, checked; errors say which list and entry.
+    pub fn check(&self) -> Result<(), String> {
+        for (list, mode) in self.lists() {
+            for (i, p) in list.iter().enumerate() {
+                check_pattern(p).map_err(|e| format!("settings: entry {} of {}: {e}", i + 1, mode.as_str()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn lists(&self) -> [(&Vec<String>, Mode); 3] {
+        [
+            (&self.off, Mode::Off),
+            (&self.follow, Mode::Follow),
+            (&self.share, Mode::Share),
+        ]
+    }
+
+    /// An item's mode: the most restrictive of the lists that name it (off,
+    /// then follow, then share), else the default mode.
+    pub fn mode_of(&self, item: &Item) -> Mode {
+        self.lists()
+            .into_iter()
+            .find(|(list, _)| list.iter().any(|p| pattern_matches(p, item)))
+            .map_or(self.default_mode(), |(_, m)| m)
+    }
+
+    /// Put `patterns` in `mode`'s list and take them out of the others.
+    pub fn set(&mut self, mode: Mode, patterns: &[String]) {
+        for p in patterns {
+            for list in [&mut self.off, &mut self.follow, &mut self.share] {
+                list.retain(|x| x != p);
+            }
+            let list = match mode {
+                Mode::Off => &mut self.off,
+                Mode::Follow => &mut self.follow,
+                Mode::Share => &mut self.share,
+            };
+            list.push(p.clone());
+        }
+    }
+}
+
+/// The remote plugin list as a device sees it: without
+/// [`LIVESYNC_PLUGIN_ID`] and without the plugins `hide` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Projection {
+    /// The file to take: the remote's bytes when nothing is hidden, else the
+    /// list without the hidden entries, written as Obsidian writes it.
+    pub bytes: Vec<u8>,
+    /// The entries left out, in the remote's order.
+    pub hidden: Vec<String>,
+}
+
+/// Project a `community-plugins.json`. `None` when it is not a JSON array of
+/// strings (the file is then not taken at all).
+pub fn project_plugin_list(remote: &[u8], hide: impl Fn(&str) -> bool) -> Option<Projection> {
+    let v: serde_json::Value = serde_json::from_slice(remote).ok()?;
+    let list = v.as_array()?;
+    let mut keep = Vec::with_capacity(list.len());
+    let mut hidden = Vec::new();
+    for e in list {
+        let id = e.as_str()?;
+        if id == LIVESYNC_PLUGIN_ID || hide(id) {
+            hidden.push(id.to_string());
+        } else {
+            keep.push(id.to_string());
+        }
+    }
+    let bytes = if hidden.is_empty() {
+        remote.to_vec()
+    } else {
+        // Two-space indent, no trailing newline: as Obsidian writes it.
+        serde_json::to_vec_pretty(&keep).expect("a list of strings serialises")
+    };
+    Some(Projection { bytes, hidden })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn it(s: &str) -> String {
+        item_of(s).map(|i| i.to_string()).unwrap_or_else(|| "-".into())
+    }
+
+    #[test]
+    fn items_of_paths() {
+        assert_eq!(it(".obsidian/app.json"), "config/app.json");
+        assert_eq!(it(".obsidian/hotkeys.json"), "config/hotkeys.json");
+        assert_eq!(it(".obsidian/snippets/wide.css"), "snippet/wide.css");
+        assert_eq!(it(".obsidian/snippets/deep/x.css"), "other/snippets");
+        assert_eq!(it(".obsidian/themes/Minimal/theme.css"), "theme/Minimal");
+        assert_eq!(it(".obsidian/themes/Minimal/sub/a.png"), "theme/Minimal");
+        assert_eq!(it(".obsidian/themes/Old.css"), "theme/Old.css");
+        assert_eq!(it(".obsidian/plugins/dataview/main.js"), "plugin/dataview");
+        assert_eq!(it(".obsidian/plugins/dataview/manifest.json"), "plugin/dataview");
+        assert_eq!(it(".obsidian/plugins/dataview/data.json"), "plugin-data/dataview");
+        assert_eq!(it(".obsidian/plugins/dataview/sub/data.json"), "plugin/dataview");
+        assert_eq!(it(".obsidian/plugins/stray.json"), "other/plugins");
+        assert_eq!(it(".obsidian/icons/x/y.svg"), "other/icons");
+        assert_eq!(it(".obsidian"), "-");
+        assert_eq!(it(".obsidian/"), "-");
+        assert_eq!(it(".obsidian//a"), "-");
+        assert_eq!(it("notes/.obsidian/app.json"), "-");
+        assert_eq!(it(".Obsidian/app.json"), "-");
+    }
+
+    #[test]
+    fn never_synced_paths() {
+        assert!(never_synced(".obsidian/plugins/obsidian-livesync/data.json").is_some());
+        assert!(never_synced(".obsidian/plugins/obsidian-livesync/main.js").is_some());
+        assert!(never_synced(".obsidian/workspace.json").is_some());
+        assert!(never_synced(".obsidian/workspace-mobile.json").is_some());
+        assert!(never_synced(".obsidian/plugins/x/node_modules/a/b.js").is_some());
+        assert!(never_synced(".obsidian/plugins/x/.git/config").is_some());
+        assert!(never_synced(".obsidian/plugins/x/main.js").is_none());
+        assert!(never_synced(".obsidian/workspaces.json").is_none());
+        assert!(never_synced(".obsidian/plugins/obsidian-livesync-x/main.js").is_none());
+    }
+
+    fn item(s: &str) -> Item {
+        let (k, n) = s.split_once('/').unwrap();
+        Item {
+            kind: ItemKind::parse(k).unwrap(),
+            name: n.into(),
+        }
+    }
+
+    #[test]
+    fn patterns() {
+        assert!(pattern_matches("theme/*", &item("theme/Minimal")));
+        assert!(!pattern_matches("theme/*", &item("plugin/Minimal")));
+        assert!(pattern_matches("plugin/obsidian-*", &item("plugin/obsidian-git")));
+        assert!(!pattern_matches("plugin/obsidian-*", &item("plugin-data/obsidian-git")));
+        assert!(pattern_matches("config/*.json", &item("config/app.json")));
+        assert!(!pattern_matches("config/*.json", &item("config/app.css")));
+        assert!(pattern_matches("snippet/a*b*c", &item("snippet/aXbYbZc")));
+        assert!(!pattern_matches("snippet/a*b*c", &item("snippet/aXbYbZ")));
+        assert!(pattern_matches("other/*", &item("other/icons")));
+        for bad in ["theme", "themes/x", "theme/", "theme/a/b", "/x", "*/x"] {
+            assert!(check_pattern(bad).is_err(), "{bad}");
+        }
+        check_pattern("plugin-data/*").unwrap();
+    }
+
+    #[test]
+    fn the_most_restrictive_mode_wins() {
+        let t: SettingsTable = toml_like(
+            Some(Mode::Follow),
+            &["plugin/obsidian-git", "plugin-data/obsidian-git", "theme/*"],
+            &[],
+            &[
+                "snippet/*",
+                "config/hotkeys.json",
+                "theme/Minimal",
+                "plugin/obsidian-git",
+            ],
+        );
+        assert_eq!(t.mode_of(&item("plugin/obsidian-git")), Mode::Off);
+        assert_eq!(t.mode_of(&item("theme/Minimal")), Mode::Off);
+        assert_eq!(t.mode_of(&item("snippet/wide.css")), Mode::Share);
+        assert_eq!(t.mode_of(&item("config/hotkeys.json")), Mode::Share);
+        assert_eq!(t.mode_of(&item("config/app.json")), Mode::Follow);
+        let mut t2 = t.clone();
+        t2.follow.push("snippet/wide.css".into());
+        assert_eq!(t2.mode_of(&item("snippet/wide.css")), Mode::Follow);
+        assert_eq!(SettingsTable::default().mode_of(&item("config/app.json")), Mode::Follow);
+        let off = toml_like(Some(Mode::Off), &[], &["config/app.json"], &[]);
+        assert_eq!(off.mode_of(&item("config/app.json")), Mode::Follow);
+        assert_eq!(off.mode_of(&item("config/core-plugins.json")), Mode::Off);
+        t.check().unwrap();
+        assert!(toml_like(None, &["nope"], &[], &[]).check().is_err());
+    }
+
+    fn toml_like(mode: Option<Mode>, off: &[&str], follow: &[&str], share: &[&str]) -> SettingsTable {
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+        SettingsTable {
+            mode,
+            off: v(off),
+            follow: v(follow),
+            share: v(share),
+        }
+    }
+
+    #[test]
+    fn set_moves_a_pattern_between_lists() {
+        let mut t = SettingsTable::default();
+        t.set(Mode::Off, &["theme/*".into(), "plugin/x".into()]);
+        t.set(Mode::Share, &["plugin/x".into()]);
+        assert_eq!(t.off, vec!["theme/*"]);
+        assert_eq!(t.share, vec!["plugin/x"]);
+        t.set(Mode::Share, &["plugin/x".into()]);
+        assert_eq!(t.share, vec!["plugin/x"], "no duplicates");
+    }
+
+    #[test]
+    fn the_plugin_list_is_projected() {
+        let remote = br#"["obsidian-livesync","dataview","obsidian-git","folder-notes"]"#;
+        let p = project_plugin_list(remote, |id| id == "obsidian-git").unwrap();
+        assert_eq!(p.hidden, vec!["obsidian-livesync", "obsidian-git"]);
+        assert_eq!(
+            String::from_utf8(p.bytes).unwrap(),
+            "[\n  \"dataview\",\n  \"folder-notes\"\n]"
+        );
+        // Nothing hidden: the remote's bytes as they are.
+        let plain = b"[\"dataview\"]\n";
+        let p = project_plugin_list(plain, |_| false).unwrap();
+        assert!(p.hidden.is_empty());
+        assert_eq!(p.bytes, plain.to_vec());
+        assert!(project_plugin_list(b"{\"a\":1}", |_| false).is_none());
+        assert!(project_plugin_list(b"[1]", |_| false).is_none());
+        assert!(project_plugin_list(b"not json", |_| false).is_none());
+    }
+}

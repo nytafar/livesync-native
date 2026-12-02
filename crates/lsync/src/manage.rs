@@ -86,9 +86,10 @@ pub enum VaultCmd {
         account: Option<String>,
         #[arg(long)]
         mode: Option<String>,
-        /// Remove an optional setting (state_dir, ignore_regex, device_name,
-        /// max_size_mb, concurrency, use_ignore_files, ignore_files,
-        /// sync_only_regex, sync_dot_paths, trash); repeatable
+        /// Remove an optional setting (settings, state_dir, ignore_regex,
+        /// device_name, max_size_mb, concurrency, use_ignore_files,
+        /// ignore_files, sync_only_regex, sync_dot_paths, trash); repeatable.
+        /// `--unset settings` turns settings sync off
         #[arg(long, value_name = "KEY")]
         unset: Vec<String>,
         /// Accept plaintext content in the end-to-end encrypted database
@@ -763,7 +764,8 @@ pub fn vault(ctx: &Setup, cmd: VaultCmd, given: &Given) -> Result<u8> {
             if let Some(a) = accept_unencrypted_content {
                 set("accept_unencrypted_content", a.then(|| true.into()))?;
             }
-            const UNSETTABLE: [&str; 10] = [
+            const UNSETTABLE: [&str; 11] = [
+                "settings",
                 "state_dir",
                 "ignore_regex",
                 "device_name",
@@ -974,6 +976,12 @@ pub(crate) fn print_vault(ctx: &Setup, name: &str, v: &Vault) {
                 println!("  dot-paths {}", w.sync_dot_paths.join(", "));
             }
             println!("  trash     {}", w.trash.as_str());
+            if let Some(t) = &w.settings {
+                println!(
+                    "  settings  .obsidian/ synced: {} by default (see `lsync settings ls`)",
+                    t.default_mode().as_str()
+                );
+            }
         }
         Err(e) => println!("  filters   INVALID: {e}"),
     }

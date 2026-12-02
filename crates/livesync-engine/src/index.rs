@@ -280,7 +280,33 @@ CREATE TABLE IF NOT EXISTS revisions (
     PRIMARY KEY (doc_id, rev)
 );
 CREATE INDEX IF NOT EXISTS revisions_path ON revisions(path, seen_ms);
+CREATE TABLE IF NOT EXISTS settings_base (
+    path    TEXT PRIMARY KEY,
+    doc_id  TEXT NOT NULL,
+    rev     TEXT NOT NULL,
+    remote  BLOB,
+    content BLOB,
+    seen_ms INTEGER NOT NULL
+);
 "#;
+
+/// Settings sync's base for one path under `.obsidian/`: the remote content
+/// this device last applied (or found already in place), and the revision
+/// it came from. An index without settings sync has none; an older lsync
+/// leaves the table alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsBase {
+    /// Vault path (`.obsidian/app.json`).
+    pub path: String,
+    pub doc_id: String,
+    pub rev: String,
+    /// The remote document's content at `rev` (`None`: deleted).
+    pub remote: Option<Vec<u8>>,
+    /// The remote side as applied: `remote`, or its projection for the
+    /// plugin list (`None`: deleted).
+    pub content: Option<Vec<u8>>,
+    pub seen_ms: i64,
+}
 
 pub const SCHEMA_VERSION: &str = "3";
 
@@ -577,6 +603,39 @@ impl Index {
 
     pub fn delete_meta(&self, key: &str) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Settings sync's bases, one per path under `.obsidian/`.
+    pub fn settings_bases(&self) -> rusqlite::Result<Vec<SettingsBase>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT path, doc_id, rev, remote, content, seen_ms FROM settings_base ORDER BY path")?;
+        let rows = st.query_map([], |r| {
+            Ok(SettingsBase {
+                path: r.get(0)?,
+                doc_id: r.get(1)?,
+                rev: r.get(2)?,
+                remote: r.get(3)?,
+                content: r.get(4)?,
+                seen_ms: r.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn set_settings_base(&self, b: &SettingsBase) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings_base(path, doc_id, rev, remote, content, seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(path) DO UPDATE SET doc_id = excluded.doc_id, rev = excluded.rev,
+               remote = excluded.remote, content = excluded.content, seen_ms = excluded.seen_ms",
+            params![b.path, b.doc_id, b.rev, b.remote, b.content, b.seen_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_settings_base(&self, path: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM settings_base WHERE path = ?1", [path])?;
         Ok(())
     }
 

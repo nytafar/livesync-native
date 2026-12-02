@@ -23,6 +23,7 @@ use crate::run::{check_url, split_userinfo, RunConfig, Tuning, WhatSyncs};
 use crate::secret::SecretRef;
 use livesync_engine::vaultfs::TrashMode;
 use livesync_model::scope::{Scope, ScopeMode};
+use livesync_model::settings::SettingsTable;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -204,6 +205,10 @@ pub struct Vault {
     /// `acceptUnencryptedContent`; default off: it stops the pull).
     #[serde(default, skip_serializing_if = "is_false")]
     pub accept_unencrypted_content: bool,
+    /// Settings sync (`.obsidian/`): the mode of each item on this device
+    /// (`[vault.NAME.settings]`). No table: settings sync is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<SettingsTable>,
 }
 
 impl Vault {
@@ -234,6 +239,7 @@ impl Vault {
             clock_jump_secs: None,
             passphrase: None,
             accept_unencrypted_content: false,
+            settings: None,
         }
     }
 
@@ -286,13 +292,18 @@ impl Vault {
 
     /// Ignore files, `sync_only_regex`, `sync_dot_paths` and `trash`, checked.
     pub fn what_syncs(&self) -> Result<WhatSyncs, String> {
-        what_syncs(
+        let mut w = what_syncs(
             self.use_ignore_files,
             self.ignore_files.as_deref(),
             self.sync_only_regex.as_deref(),
             self.sync_dot_paths.as_deref(),
             self.trash.as_deref(),
-        )
+        )?;
+        if let Some(t) = &self.settings {
+            t.check()?;
+        }
+        w.settings = self.settings.clone();
+        Ok(w)
     }
 
     pub fn folder_path(&self, dirs: &Dirs) -> PathBuf {
@@ -373,6 +384,7 @@ pub fn what_syncs(
         sync_only_regex: sync_only_regex.unwrap_or_default().to_string(),
         sync_dot_paths: dots,
         trash,
+        settings: None,
     })
 }
 
