@@ -93,6 +93,7 @@ A database that a plugin or CLI from 1.0.46 on set up new is refused for now (NF
 | `lsync doctor` | Check the config, the secret stores, the vault folders, the watch limit and the service. |
 | `lsync import FILE` | The plugin's `data.json` or the official CLI's `settings.json` to an account and a vault. |
 | `lsync adopt [--dry-run]` | Take over a folder that is already in sync, before its first sync here. |
+| `lsync settings ls\|set\|publish` | [Settings sync](#settings-obsidian): the table of item modes, each item's state, and the one explicit overwrite. |
 | `lsync serve`, `lsync service install\|uninstall\|status\|logs` | The service, and installing it. |
 | `lsync account add\|ls\|passwd\|rm`, `lsync vault add\|ls\|edit\|enable\|disable\|rm` | Edit `lsync.toml`, keeping its comments. |
 | `lsync pause`, `resume`, `sync-now`, `reload`, `events` | Talk to the running service. |
@@ -104,8 +105,49 @@ With more than one vault, name one: `lsync --vault notes sync`. `flush` and `wai
 
 - **Ignore files** (`ignore_files = [".gitignore"]` for a vault) work as in the plugin and the official CLI, so every client agrees on what is in the vault. They are **not git's rules**: `*.log` matches only beside its ignore file, so write `**/*.log` for git's behaviour. Edits apply while running, an unreadable ignore file stops its folder instead of syncing it, and ignored folders such as `node_modules/` are never watched. `lsync check-ignore` explains any path.
 - **The trash.** A file deleted on another device is moved to `<vault>/.trash/` with its folders kept (or to the system trash, or deleted: `trash = "system"`, `"none"`). Only a file that still matches its synced version is moved; an edited one is kept.
-- **Dot-paths** (`.obsidian/`, other dot-folders and dot-files) stay out, except the ones listed in `sync_dot_paths`; `.obsidian/` never syncs.
+- **Dot-paths** (other dot-folders and dot-files) stay out, except the ones listed in `sync_dot_paths`. `.obsidian/` syncs only through [settings sync](#settings-obsidian), item by item, and never as ordinary files.
 - **Folder scope:** all folders, only some (`--include`) or all but some (`--exclude`).
+
+## Settings (`.obsidian/`)
+
+Off unless the vault has a settings table. With one, a device takes the settings it wants from the others (app settings, hotkeys, plugins, themes, snippets), item by item, through the same `i:` documents the plugin's Hidden File Sync uses, and nothing it chooses can switch anything off elsewhere.
+
+```sh
+lsync settings set follow                       # on: take everything from the server, push nothing
+lsync settings set off 'plugin/obsidian-git' 'theme/*'
+lsync settings set share 'snippet/*' config/hotkeys.json
+lsync settings ls                               # every item, its mode and its state
+lsync settings publish --dry-run                # what `publish` would replace on the server
+```
+
+This writes `[vault.NAME.settings]` in `lsync.toml` (`lsync vault edit NAME --unset settings` turns it off):
+
+```toml
+[vault.notes.settings]
+mode = "follow"                       # items not named below
+off = ["plugin/obsidian-git", "theme/*"]
+share = ["snippet/*", "config/hotkeys.json"]
+```
+
+**Items** are `config/<file>` (a file directly in `.obsidian/`), `snippet/<file>`, `theme/<name>`, `plugin/<id>` (a plugin's files but `data.json`), `plugin-data/<id>` (its `data.json`) and `other/<name>`; `*` matches within a name. **Modes:**
+
+- `off`: never read, written or pushed here.
+- `follow`: taken from the server; nothing from this device is ever pushed.
+- `share`: two-way. A local change is pushed as a child of the revision this device last took, so a server that moved meanwhile is taken first; a file deleted here is deleted on the server only if this device had it in sync. `lsync settings publish` is the one explicit overwrite: this device's `share` files replace the server's (for a server holding stale settings), without deleting anything there.
+
+An item in more than one list gets the most restrictive mode. Never synced, whatever the table says: the LiveSync plugin and its data (credentials), `workspace.json` and `workspace-mobile.json`, `.DS_Store`, anything in `node_modules` or `.git`, and anything that is or lies below a symlink (a plugin under development linked to its checkout is never replaced and never read).
+
+**Local overrides.** JSON is compared by value, never by layout. When both sides changed a JSON object, the keys are merged and the server wins where both changed the same key; lists of plugin IDs are merged as sets; anything else is replaced. So in `follow`, a setting changed on this device stays as a local override until the server changes that same key, and turning a plugin off here keeps it off here only. Whenever a local version is replaced or removed and held something the result does not, a copy is kept in the vault's state folder (`settings-kept/<time>/`), and `lsync sync` says where.
+
+**The plugin list** (`community-plugins.json`) is one list for every device, so each device sees it projected: without LiveSync (an lsync device must not run it) and without the plugins that are `off` here. The projection holds for the local list too: a plugin the server's list names but this device hides is taken out of the local list (a copy kept aside), while a plugin only the local list names stays (with `allow_plugin`, a local `obsidian-livesync` entry is left as it is). A device pushes the list only when its projection hides nothing; otherwise the list is read-only on that device in every mode, and `lsync settings ls` says so. A plugin toggled on such a device does not reach the others; in exchange, no device can disable LiveSync or a plugin elsewhere through the list.
+
+**Ignore files apply to `.obsidian/` too**, as for the plugin: a root `.gitignore` that names `.obsidian/` keeps every setting out. `lsync sync`, `lsync status` and `lsync settings ls` name the ignore file, line and pattern (or the `ignore_regex` rule) that does it.
+
+**With plugin devices.** A plugin device with Hidden File Sync on applies whatever lsync pushes at once and as is (it has no pull-only mode); that is why `follow` exists and why a projected list is never pushed. A device with Customisation Sync on (from 1.0.52) ignores `i:` documents for every item it has not set to Automatic, and takes part only for those items. lsync does not read or write Customisation Sync's own documents (`ix:`, `ps:`).
+
+`lsync settings ls` lists every item, here or on the server as of the last sync, with its mode and state: in sync, a local override, to push, on the server but not taken yet, or why not (off, never synced, ignored by which rule, over the size limit, a symlink). `lsync settings set` says when a pattern cannot take effect: a more restrictive list still matches it, or the item is never synced.
+
+`lsync pull` and a pull-only vault take settings and never push them. `lsync status` shows the last settings pass, and says when settings changed here after Obsidian last saved its workspace (reopen Obsidian to load them).
 
 ## Safety
 
@@ -208,7 +250,7 @@ Not yet:
 - path obfuscation, V1 encryption, encrypted internal metadata and NFC path identity; such databases are refused;
 - setup URIs and QR codes (`lsync import` reads the settings files);
 - merging conflicts: they are left for the desktop plugin;
-- Hidden File Sync and Customisation Sync (`.obsidian/`);
+- Customisation Sync (`ix:`, `ps:`); settings sync uses Hidden File Sync's documents, and the phone's `isDesktopOnly` filter for the plugin list is not there yet;
 - code signing and notarisation on macOS, and an app-store listing for Android.
 
 ## Reference
@@ -219,7 +261,7 @@ Not yet:
 - Follows the database's `_changes` feed with a `_selector` that leaves out chunks, then fetches chunks on demand through `POST _all_docs {keys}`.
 - **Pushes local changes** the way the official clients store them: the `v3-rabin-karp` splitter ported byte for byte (so chunk IDs match and deduplicate), chunks uploaded before the metadata that names them, metadata written against the revision the file was synced at. If the remote moved on meanwhile, the local edit is stored as a child of that revision instead (a conflict the desktop plugin resolves); nothing is overwritten.
 - **Deletes are soft deletes** (`deleted: true`) against the synced revision, only for files that were in sync. A remote delete moves the local file into the trash (see "What syncs" below). A move into `.trash/` is Obsidian's delete; a move out of the synced folders (or into another dot-folder) is not a delete. A pass that would delete more than 20 files with no known destination (`MASS_DELETE_MIN`), when they are also more than half of the tracked files, stops and asks instead, as does one that finds the synced folders empty and would delete 3 or more.
-- Watches the vault (one watch per folder, never `.obsidian/` nor a folder an ignore file ignores as a whole), waits until a file has been stable for 2 s, and rescans every 15 minutes in case an event was missed.
+- Watches the vault (one watch per folder, never a folder an ignore file ignores as a whole, and `.obsidian/` only for a vault with `share` settings, where a change there runs a settings pass once settled; the workspace files never do), waits until a file has been stable for 2 s, and rescans every 15 minutes in case an event was missed.
 - **Notices a dead connection quickly.** The longpoll asks CouchDB for a heartbeat every 10 s and reconnects after 25 s without one, so a link that died in sleep or a Wi-Fi switch is noticed within 25 s. When the wall clock jumps 10 s or more past the monotonic clock, the machine slept: it drops its connections, reconnects and rescans the vault at once. The Android app keeps a 30 s heartbeat (each heartbeat wakes the radio) with a 75 s timeout, and relies on the system's network callbacks instead of the clock check; a network change also drops the pooled connections. Both timeouts stay below the HTTP read timeout (90 s), so a dead longpoll is noticed by its own check. Each reconnect runs the gates again. All three are per-vault settings (below).
 - **The daemon judges a burst of deletes as one:** a delete with no known destination goes out only once no other file has gone missing for 10 s (or after 2 minutes of steady deleting), so a burst the watcher spreads over several passes still meets the mass-delete stop. Steady deleting that goes on past the 2 minutes stays one burst until a 10 s pause: the deletes already sent count with the ones still missing, so a slow wipe stops before more than half of the files are gone. Allowing a stopped deletion covers the files that stop listed, and only if the stop is still the one shown when you allow it; files deleted after it are checked again.
 - **The stop fails closed when files cannot be checked.** Files under a folder that cannot be read (or that an unreadable ignore file leaves undecided) are never deleted, and when the stop or a burst depends on them they count as still missing: the stop stands and lists them, and an allowed stop waits until it can check them all (`lsync status` and the app say so). The deletes the daemon holds and the burst's count are kept in the index, so a restart neither forgets them nor ends the burst. A one-shot `lsync sync` counts an open burst (the deletes the daemon sent, and the ones it held, which this pass decides) and, when the command began within 10 s of the burst's last delete, adds what it deletes to it; a command that began more than 10 s after it ends the burst, as the daemon's quiet period does. The 10 s are measured to when the command began (for a routed `lsync sync`, before the service stops the daemon), not to when the pass gets to the deletes, so a slow pull or a slow daemon stop does not make a burst look over. So a sync in the middle of a wipe neither forgets the wipe's start nor lets the rest through as a new, smaller burst; the one case it cannot see is a daemon that was killed and a wipe that went on unwatched for more than 10 s before the next command. While some of a burst's files cannot be checked, the burst is kept and counted, but deletes after a quiet period no longer join it. A stop saved by v0.2.1 (without its list of files) counts every file that cannot be checked as missing, and is shown anew with its list.
@@ -230,7 +272,7 @@ Not yet:
 - Keeps a small SQLite **sync index**. It records one row per path: the revision on disk, its chunk IDs, and the size, mtime and xxh64 hash of the bytes. It also stores the changes sequence, the remote identity and the PREFERRED tweaks adopted at setup.
 - **Never overwrites or deletes a local file that changed since it was synced.** Such files are reported as `dirty`.
 - Skips the following:
-  - hidden-file and customisation documents (`i:`, `ix:`, `ps:`) and every dot-path (`.obsidian/`, `.trash/`, dotfiles) not in `sync_dot_paths`;
+  - customisation documents (`ix:`, `ps:`), hidden-file documents (`i:`) outside settings sync, and every dot-path (`.obsidian/`, `.trash/`, dotfiles) not in `sync_dot_paths` (settings sync handles `.obsidian/` on its own);
   - `redflag*.md`, `flag_*.md` and `livesync_log_*` at the vault root;
   - anything matching the local `syncIgnoreRegEx`, or not matching a set `syncOnlyRegEx` (upstream syntax: entries joined by `|[]|`, `!!` negates, spaces and newlines are dropped);
   - anything an ignore file ignores, when ignore files are on;
