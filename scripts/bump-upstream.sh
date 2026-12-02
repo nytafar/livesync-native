@@ -5,6 +5,7 @@
 #   scripts/bump-upstream.sh                 # the latest upstream release
 #   scripts/bump-upstream.sh 1.0.50          # a given release tag
 #   scripts/bump-upstream.sh --dry-run [TAG] # only show what would change
+#   scripts/bump-upstream.sh --check [TAG]   # is moving there mechanical? (the weekly job)
 #
 # Steps:
 #   1. Read the release's package.json and package-lock.json from GitHub and
@@ -20,7 +21,14 @@
 #      and COMPATIBILITY.md.
 #   6. Fetch the reference source of the release and build its CLI and
 #      plug-in (scripts/upstream.sh ref; per-release folders, never clobbered).
-#   7. Show what changed, and what is left to do.
+#   7. Show what changed: the fixtures whose content moved beyond their
+#      version stamp, and the upstream files that define what is stored
+#      (scripts/upstream-watch.sh) that differ between the two releases. With
+#      neither, the bump is mechanical; otherwise those are what to read.
+#      Then what is left to do.
+#
+# --check writes the same (steps 2 to 5) but skips step 6, and exits 10 unless
+# the bump is mechanical: for a throwaway checkout, followed by `cargo test`.
 #
 # Safe to re-run (each step is idempotent). Never commits or pushes.
 set -euo pipefail
@@ -28,11 +36,13 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$REPO"
 
 DRY=0
+CHECK=0
 TAG=
 for a in "$@"; do
   case $a in
     --dry-run) DRY=1 ;;
-    -h | --help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --check) CHECK=1 ;;
+    -h | --help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "bump: unknown option $a" >&2; exit 2 ;;
     *) TAG=$a ;;
   esac
@@ -145,7 +155,11 @@ done
 echo "  done"
 
 step "6. reference source and the official CLI of $TAG"
-scripts/upstream.sh ref
+if [[ $CHECK == 1 ]]; then
+  echo "  skipped (--check)"
+else
+  scripts/upstream.sh ref
+fi
 
 step "7. what changed"
 git status --short -- upstream.env tools/golden fixtures/golden README.md AGENTS.md COMPATIBILITY.md
@@ -158,6 +172,16 @@ for f in $(git diff --name-only -- fixtures/golden); do
   if [[ $n -gt 0 ]]; then echo "  $f: $n changed lines"; moved=1; fi
 done
 [[ $moved == 1 ]] || echo "  none (fixtures with any change: $fixtures)"
+if [[ $moved == 1 ]]; then
+  cat <<'EOF'
+  A fixture moves for one of three reasons; find which before touching Rust:
+    - upstream changed what it computes: port the change (never edit fixtures);
+    - upstream changed only what it reports (an error's name, a message): no port;
+    - the generator's stand-ins for upstream's internals no longer fit
+      (tools/golden/*.mjs): fix the generator. Many results turning null at
+      once is this.
+EOF
+fi
 
 # The release before this bump: the committed pin (so a re-run still knows it).
 old_tag=$(git show HEAD:upstream.env 2>/dev/null | sed -n 's/^PLUGIN_RELEASE=//p')
@@ -167,17 +191,41 @@ if [[ "$old_tag" == "$TAG" ]]; then
   echo "The committed pin is already $TAG: nothing moved, nothing is left to do but the gate."
   exit 0
 fi
+
+echo
+echo "upstream files that define what is stored, $old_tag -> $TAG:"
+watch=0
+scripts/upstream-watch.sh "$old_tag" "$TAG" | sed 's/^/  /' || watch=${PIPESTATUS[0]}
+[[ $watch == 0 || $watch == 10 ]] || { echo "bump: the watch itself failed (scripts/upstream-watch.sh $old_tag $TAG)" >&2; exit 1; }
+
+echo
+if [[ $moved == 0 && $watch == 0 ]]; then
+  mechanical=1
+  echo "VERDICT: mechanical. No fixture's content moved and no watched upstream file differs:"
+  echo "  $TAG stores what $old_tag stores. Nothing to read; the gate and the interop scenarios confirm it."
+else
+  mechanical=0
+  echo "VERDICT: needs reading."
+  [[ $moved == 0 ]] || echo "  - fixtures moved (above)"
+  [[ $watch == 0 ]] || echo "  - watched upstream files differ (above): new settings, tweaks, features, generations, formats"
+fi
+if [[ $CHECK == 1 ]]; then
+  [[ $mechanical == 1 ]] || exit 10
+  exit 0
+fi
 cat <<EOF
 
 Left to do (nothing is committed):
   1. The gate: cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
      (a changed fixture fails the test that ports it; port upstream's change, never edit fixtures).
   2. The interop scenarios against $TAG: scripts/interop.sh (dev container only).
-  3. Read upstream's changes from $old_tag to $TAG:
-       https://github.com/vrtmrz/obsidian-livesync/compare/$old_tag...$TAG
+  3. Read what the verdict above names. For behaviour a client should mirror
+     (validation, conflicts, deletes), the release notes from $old_tag to $TAG:
        https://github.com/vrtmrz/obsidian-livesync/releases
        ${LSYNC_REF_DIR:-$HOME/code/ref}/obsidian-livesync-$TAG/updates.md
-     looking for new settings, tweaks, features, generations and format changes.
+       https://github.com/vrtmrz/obsidian-livesync/compare/$old_tag...$TAG
+     A livesync-commonlib minor version is a change to its TypeScript API,
+     not to what is stored.
   4. COMPATIBILITY.md: its table now names $TAG through the pin markers; keep a
      row for ${old_tag}-cli if it stays tested, and update the notes on what
      changed between $old_tag and $TAG.

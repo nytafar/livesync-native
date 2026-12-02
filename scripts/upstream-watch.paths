@@ -1,0 +1,41 @@
+# The upstream files that define what is stored in a database and what a
+# client must agree on: constants, types, defaults and the feature list.
+# scripts/upstream-watch.sh compares each between two releases; a difference
+# is what a person reads before a bump (AGENTS.md, "Bumping upstream").
+#
+# Declarations only. Logic (chunking, hashing, merging, ignore matching,
+# encryption) is not listed: the golden vectors and the interop scenarios
+# say when that moves.
+#
+# Format: `commonlib <path>` or `plugin <path>`, paths as in the repository
+# at the pinned release. A path the pin does not have fails the watch, so a
+# file upstream moved cannot drop out of the list unnoticed.
+
+# Settings: their defaults, the ones a database prefers (the milestone's
+# tweaks), how tweaks are compared, and the settings' types.
+commonlib src/common/models/setting.const.defaults.ts
+commonlib src/common/models/setting.const.preferred.ts
+commonlib src/common/models/setting.type.ts
+commonlib src/common/models/tweak.definition.ts
+commonlib src/common/models/tweak.compatibility.ts
+# The slots of a settings QR code (lsync's setup import reads them).
+commonlib src/common/models/setting.const.qr.ts
+# The version document, document types and ID prefixes.
+commonlib src/common/models/shared.const.behabiour.ts
+commonlib src/common/models/db.type.ts
+commonlib src/common/models/db.const.ts
+# The milestone and what devices negotiate through it.
+commonlib src/pouchdb/negotiation.ts
+# Generations and the feature list (`used_features`), and their contract.
+commonlib src/pouchdb/remoteFeatureCompatibility.ts
+commonlib docs/remote-feature-compatibility.md
+# Document IDs from paths, and path identity.
+commonlib src/string_and_binary/path.ts
+commonlib src/common/pathNormalization.ts
+# What end-to-end encryption does to a document.
+commonlib src/pouchdb/encryption.ts
+
+# What a new database gets from the plug-in and the CLI, and what the
+# plug-in's setup turns on with end-to-end encryption.
+plugin src/common/core/settings/newVaultSettings.ts
+plugin src/modules/features/SetupWizard/dialogs/SetupRemoteE2EE.svelte
