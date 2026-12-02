@@ -364,19 +364,29 @@ const DiffMatchPatch = dmpModule.diff_match_patch ?? dmpModule;
 
 async function upstreamMerge(path, base, left, right) {
     const leaves = { "1-base": base, "2-left": left, "2-right": right };
+    const entry = (p, rev) => {
+        const leaf = leaves[rev];
+        if (!leaf) return false;
+        return { _id: p, _rev: rev, path: p, type: "plain", datatype: "plain", data: [leaf.data], mtime: leaf.mtime, ctime: leaf.mtime, deleted: false };
+    };
     const cm = new ConflictManager({
         entryManager: {
-            getDBEntry: async (p, opt) => {
-                const leaf = leaves[opt?.rev];
-                if (!leaf) return false;
-                return { _id: p, _rev: opt.rev, path: p, type: "plain", datatype: "plain", data: [leaf.data], mtime: leaf.mtime, ctime: leaf.mtime, deleted: false };
+            getDBEntry: async (p, opt) => entry(p, opt?.rev),
+            // commonlib 0.8: leaves are read as metadata plus their recorded path.
+            getConflictEntryMeta: async (p, opt) => {
+                const e = entry(p, opt?.rev);
+                return e && { metadata: e, path: p };
             },
+            getDBEntryFromMeta: async (meta) => meta,
         },
         pathService: { path2id: async (p) => p },
+        // commonlib 0.8: recorded paths are compared under the path identity lsync syncs (0).
+        settingService: { currentSettings: () => ({ pathNormalizationVersion: 0 }) },
         database: {
             get: async (id, opt) => ({
                 _id: id,
                 _rev: opt.rev,
+                path: id,
                 _revs_info: [
                     { rev: opt.rev, status: "available" },
                     { rev: "1-base", status: "available" },
@@ -384,7 +394,7 @@ async function upstreamMerge(path, base, left, right) {
             }),
         },
     });
-    const r = await cm.tryAutoMergeSensibly(path, { _rev: "2-left" }, ["2-right"]);
+    const r = await cm.tryAutoMergeSensibly(path, { _id: path, _rev: "2-left" }, ["2-right"]);
     return r === false ? null : r.result;
 }
 
@@ -593,6 +603,27 @@ for (let i = 0; i < 150; i++) {
     let right = mutateObject(base);
     if (mr() % 2) left = mutateObject(left);
     await mergeCase(`object/random/${i}`, "random.json", JI(base), JI(left), JI(right), 2000 + (mr() % 2) * 1000, 2500);
+}
+// The harness above stands in for commonlib's database and managers, and
+// ConflictManager answers "no automatic merge" to anything it throws on. A
+// commonlib that asks more of its caller would turn every case into null
+// without an error: these cases say whether the harness still reaches the merge.
+for (const [name, merges] of [
+    ["lines/left-only", true],
+    ["lines/different-lines", true],
+    ["object/app-json-keys", true],
+    ["lines/change-vs-change", false],
+    ["object/same-key-different", false],
+]) {
+    const c = mergeCases.find((c) => c.name === name);
+    if (!c) throw new Error(`merge canary ${name} is not among the cases`);
+    if ((c.result !== null) !== merges) {
+        throw new Error(
+            `merge canary ${name}: upstream ${c.result === null ? "did not merge" : "merged"} it. ` +
+                "The stand-ins in upstreamMerge() no longer give ConflictManager what it reads " +
+                "(compare its getConflictedDoc and tryAutoMergeSensibly with the stubs); fix the harness, not the Rust port."
+        );
+    }
 }
 emit("merge.json", mergeCases);
 

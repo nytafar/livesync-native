@@ -2,11 +2,11 @@
  "meta": {
   "generator": "tools/golden/generate.mjs",
   "package": "@vrtmrz/livesync-commonlib",
-  "version": "0.4.3"
+  "version": "0.8.1"
  },
  "upstream": {
-  "commonlib": "0.4.3",
-  "octagonalWheels": "0.1.56"
+  "commonlib": "0.8.1",
+  "octagonalWheels": "0.1.57"
  },
  "keys": {
   "main": {
@@ -29,8 +29,7 @@
    "envelope": "%=YYKdVcGKks5Mpm7WdUpLWZk7jHJ4kf5DQ9bE5v2qd+jh/96SUQ0vRIHxfpNDmBYOnksTxLbZvRyEKGyGO1A4AHWjLANAZchyQhNeKcQw5K5aDwUzCEVvuM18ILoUXIbQbP2Svbe+ZqrXsTe/mEgg",
    "expect": "authentication",
    "upstreamError": {
-    "name": "OperationError",
-    "message": "The operation failed for an operation-specific reason"
+    "name": "OperationError"
    }
   },
   {
@@ -39,8 +38,7 @@
    "envelope": "%=YYKdVcGKks5Mpm7WdUpLWZk7jHJ4kf5DQ9bE5v2qd+jh/96SUQ0vRIHxfpNDmBYOnksTxLbZvRyEKGyGO1A4AHWjLANAZchyQhNeKcQw5K5aDwUzCEVvuM18ILoUXIbQbP2Svbe+ZqrXsTe/mEgg",
    "expect": "authentication",
    "upstreamError": {
-    "name": "OperationError",
-    "message": "The operation failed for an operation-specific reason"
+    "name": "OperationError"
    }
   },
   {
@@ -49,8 +47,7 @@
    "envelope": "%=YIKdVcGKks5Mpm7WdUpLWZk7jHJ4kf5DQ9bE5v2qd+jh/96SUQ0vRIHxfpNDmBYOnksTxLbZvRyEKGyGO1A4AHWjLANAZchyQhNeKcQw5K5aDwUzCEVvuM18ILoUXIbQbP2Svbe+ZqrXsTe/mEgg",
    "expect": "authentication",
    "upstreamError": {
-    "name": "OperationError",
-    "message": "The operation failed for an operation-specific reason"
+    "name": "OperationError"
    }
   },
   {
@@ -59,8 +56,7 @@
    "envelope": "%=YYKdVcGKks5Mpm7WdUpLWZk7jHJ5kf5DQ9bE5v2qd+jh/96SUQ0vRIHxfpNDmBYOnksTxLbZvRyEKGyGO1A4AHWjLANAZchyQhNeKcQw5K5aDwUzCEVvuM18ILoUXIbQbP2Svbe+ZqrXsTe/mEgg",
    "expect": "authentication",
    "upstreamError": {
-    "name": "OperationError",
-    "message": "The operation failed for an operation-specific reason"
+    "name": "OperationError"
    }
   },
   {
@@ -69,8 +65,7 @@
    "envelope": "%=YYKdVcGKks5Mpm7WdUpLWZk7jHJ4kf5DQ9bE5v2qd+jh/96SUQ0vRIHxfpNDmBYOnksSxLbZvRyEKGyGO1A4AHWjLANAZchyQhNeKcQw5K5aDwUzCEVvuM18ILoUXIbQbP2Svbe+ZqrXsTe/mEgg",
    "expect": "authentication",
    "upstreamError": {
-    "name": "OperationError",
-    "message": "The operation failed for an operation-specific reason"
+    "name": "OperationError"
    }
   },
   {
@@ -79,8 +74,7 @@
    "envelope": "%=YYKdVcGKks5Mpm7WdUpLWZk7jHJ4kf5DQ9bE5v2qd+jh/96SUQ0vRIHxfpNDmBYOnksTxLbZvRyEKGyGO1A4AHWjLANAZchyQhNeKcQw5K5aDwUzCEVvuM18ILoUXIbQbP2Svbe+ZqrXsTe/mEgh",
    "expect": "authentication",
    "upstreamError": {
-    "name": "OperationError",
-    "message": "The operation failed for an operation-specific reason"
+    "name": "OperationError"
    }
   },
   {
@@ -89,8 +83,7 @@
    "envelope": "%=YYKdVcGKks5Mpm7WdUpLWZk7jHJ4kf5DQ9bE5v2qd+jh/96SUQ0vRIHxfpNDmBYOnksTxLbZvRyEKGyGO1A4AHWjLANAZchyQhNeKcQw5K5aDwUzCEVvuM18ILoUXIbQbP2Svbe+ZqrXsTe/mEg=",
    "expect": "authentication",
    "upstreamError": {
-    "name": "OperationError",
-    "message": "The operation failed for an operation-specific reason"
+    "name": "OperationError"
    }
   },
   {
@@ -99,8 +92,7 @@
    "envelope": "%=YYKdVcGKks5Mpm7WdUpLWZk7jHJ4kf5DQ9bE5v2qd+jh/96SUQ0vRIHxfpM=",
    "expect": "authentication",
    "upstreamError": {
-    "name": "OperationError",
-    "message": "The provided data is too small."
+    "name": "OperationError"
    }
   },
   {

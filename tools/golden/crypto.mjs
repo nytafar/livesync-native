@@ -76,10 +76,12 @@ const KEYS = {
 };
 const saltOf = (k) => new Uint8Array(Buffer.from(KEYS[k].pbkdf2Salt, "base64"));
 
+// An OperationError comes from the runtime's WebCrypto, not from commonlib, and
+// its wording differs between node versions: only its name is recorded.
 function describe(e) {
     return {
         name: e?.name ?? typeof e,
-        message: String(e?.message ?? e),
+        ...(e?.name === "OperationError" ? {} : { message: String(e?.message ?? e) }),
         ...(e?.code ? { code: e.code } : {}),
         ...(e?.contentKind ? { contentKind: e.contentKind, documentId: e.documentId } : {}),
     };
@@ -96,13 +98,14 @@ function classify(err) {
     if (err.code === "UNENCRYPTED_CONTENT_REJECTED") {
         return { error: "rejected", contentKind: err.contentKind, documentId: err.documentId };
     }
-    if (err.message.includes("Encrypted file content uses a representation")) {
+    const message = err.message ?? "";
+    if (message.includes("Encrypted file content uses a representation")) {
         return { error: "unsupported", unsupported: "UnreadableEncryptedContent" };
     }
-    if (err.message.includes("Unknown encryption version")) return { error: "unsupported", unsupported: "UnknownCiphertext" };
+    if (message.includes("Unknown encryption version")) return { error: "unsupported", unsupported: "UnknownCiphertext" };
     if (err.name === "OperationError") return { error: "authentication" };
-    if (err.name === "TypeError" || err.message.startsWith("Invalid")) return { error: "malformed" };
-    throw new Error(`unclassified upstream error: ${err.name}: ${err.message}`);
+    if (err.name === "TypeError" || message.startsWith("Invalid")) return { error: "malformed" };
+    throw new Error(`unclassified upstream error: ${err.name}: ${message}`);
 }
 
 // ---------- chunk IDs ----------

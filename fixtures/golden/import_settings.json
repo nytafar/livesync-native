@@ -2,7 +2,7 @@
  "meta": {
   "generator": "tools/golden/generate.mjs",
   "package": "@vrtmrz/livesync-commonlib",
-  "version": "0.4.3"
+  "version": "0.8.1"
  },
  "salt_of_passphrase": "rHGMPtr6oWw7VSa3W3wpa8fT8U",
  "connection": {

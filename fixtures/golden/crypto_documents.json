@@ -2,11 +2,11 @@
  "meta": {
   "generator": "tools/golden/generate.mjs",
   "package": "@vrtmrz/livesync-commonlib",
-  "version": "0.4.3"
+  "version": "0.8.1"
  },
  "upstream": {
-  "commonlib": "0.4.3",
-  "octagonalWheels": "0.1.56"
+  "commonlib": "0.8.1",
+  "octagonalWheels": "0.1.57"
  },
  "keys": {
   "main": {
@@ -72,8 +72,7 @@
    "outgoing": {
     "error": "authentication",
     "upstream": {
-     "name": "OperationError",
-     "message": "The operation failed for an operation-specific reason"
+     "name": "OperationError"
     }
    }
   },
@@ -90,8 +89,7 @@
    "outgoing": {
     "error": "authentication",
     "upstream": {
-     "name": "OperationError",
-     "message": "The operation failed for an operation-specific reason"
+     "name": "OperationError"
     }
    }
   },
@@ -291,8 +289,7 @@
    "outgoing": {
     "error": "authentication",
     "upstream": {
-     "name": "OperationError",
-     "message": "The operation failed for an operation-specific reason"
+     "name": "OperationError"
     }
    }
   },
@@ -309,8 +306,7 @@
    "outgoing": {
     "error": "authentication",
     "upstream": {
-     "name": "OperationError",
-     "message": "The operation failed for an operation-specific reason"
+     "name": "OperationError"
     }
    }
   },
@@ -731,7 +727,7 @@
     "error": "unsupported",
     "unsupported": "UnreadableEncryptedContent",
     "upstream": {
-     "name": "Error",
+     "name": "UnsupportedEncryptedDocumentFormatError",
      "message": "Encrypted file content uses a representation which this E2EE reader cannot decrypt."
     }
    }
@@ -754,7 +750,7 @@
     "error": "unsupported",
     "unsupported": "UnreadableEncryptedContent",
     "upstream": {
-     "name": "Error",
+     "name": "UnsupportedEncryptedDocumentFormatError",
      "message": "Encrypted file content uses a representation which this E2EE reader cannot decrypt."
     }
    }
