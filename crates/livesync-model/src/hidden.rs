@@ -1,0 +1,155 @@
+//! Hidden File Sync documents (`i:.obsidian/...`): the format settings sync
+//! reads and writes, as Self-hosted LiveSync 1.0.53 stores it through
+//! commonlib 0.8.1. Pinned by `fixtures/golden/hidden_docs.json`.
+//!
+//! Upstream: commonlib `src/string_and_binary/path.ts` (`path2id_base`,
+//! `addPrefix`, `isPlainText`), `src/services/base/PathService.ts`
+//! (`path2id`: the `i:` prefix kept, the rest lower-cased on a
+//! case-insensitive database), `src/managers/EntryManager/EntryManagerImpls.ts`
+//! (`putDBEntryInternal`: the stored fields; `readDBEntryMeta`: the metadata a
+//! deletion starts from), and the plugin's
+//! `src/features/HiddenFileSync/CmdHiddenFileSync.ts` (`loadBaseSaveData`,
+//! `storeInternalFileToDatabaseCore`, `deleteInternalFileOnDatabaseCore`).
+
+use crate::doc::FileKind;
+use crate::path::{is_plain_text, path_to_id};
+use serde_json::{json, Map, Value};
+
+/// The prefix of a hidden file's document path and ID (`ICHeader`).
+pub const HIDDEN_PREFIX: &str = "i:";
+
+/// The vault's settings folder: the only one settings sync covers.
+pub const CONFIG_DIR: &str = ".obsidian";
+
+/// The document path of a vault file: `i:` and the path as it is.
+pub fn hidden_doc_path(vault_path: &str) -> String {
+    format!("{HIDDEN_PREFIX}{vault_path}")
+}
+
+/// The document ID of a vault file: `path2id_base` on the prefixed path,
+/// lower-cased as a whole when the database is case-insensitive.
+pub fn hidden_doc_id(vault_path: &str, case_insensitive: bool) -> String {
+    path_to_id(&hidden_doc_path(vault_path), case_insensitive)
+}
+
+/// The vault path a hidden document stands for (its `path` without `i:`),
+/// when it has the prefix.
+pub fn vault_path_of(doc_path: &str) -> Option<&str> {
+    doc_path.strip_prefix(HIDDEN_PREFIX).filter(|p| !p.is_empty())
+}
+
+/// Whether a vault path lies in the settings folder (`.obsidian/...`).
+pub fn in_config_dir(vault_path: &str) -> bool {
+    vault_path
+        .strip_prefix(CONFIG_DIR)
+        .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+}
+
+/// How 1.0.53 stores a hidden file: `plain` for the plain-text names
+/// (`readHiddenFileAuto` reads them as text), `newnote` for everything else,
+/// JSON included. Readers take whatever the document says: older plugins
+/// stored JSON as `plain`.
+pub fn hidden_kind(vault_path: &str) -> FileKind {
+    if is_plain_text(vault_path) {
+        FileKind::Plain
+    } else {
+        FileKind::Binary
+    }
+}
+
+fn type_str(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Plain => "plain",
+        FileKind::Binary => "newnote",
+    }
+}
+
+/// The document a new hidden file is stored as (without `_rev`): the fields
+/// `putDBEntry` puts, with `ctime` 0 as the plugin's base for a file the
+/// database does not have yet. `children` are the chunk IDs in order.
+pub fn hidden_entry(vault_path: &str, children: &[String], mtime: i64, size: u64, case_insensitive: bool) -> Value {
+    json!({
+        "children": children,
+        "_id": hidden_doc_id(vault_path, case_insensitive),
+        "path": hidden_doc_path(vault_path),
+        "ctime": 0,
+        "mtime": mtime,
+        "size": size,
+        "type": type_str(hidden_kind(vault_path)),
+        "eden": {},
+    })
+}
+
+/// The deletion the plugin puts over a stored hidden document `stored` (as
+/// read with its `_rev`): the metadata `readDBEntryMeta` makes of it, with
+/// `mtime` now, `size` 0, no children and `deleted: true`. `vault_path` is
+/// the file's path as the deleting device spells it (the document keeps it).
+///
+/// One difference, on purpose: upstream copies `_conflicts` into the body
+/// when the document has any (it removes those revisions first); this never
+/// does, so the body is the same whether or not there were conflicts.
+pub fn hidden_deletion(stored: &Value, vault_path: &str, now_ms: i64) -> Value {
+    let get = |k: &str| stored.get(k).cloned().unwrap_or(Value::Null);
+    let datatype = match stored.get("type").and_then(Value::as_str) {
+        Some("newnote") => "newnote",
+        _ => "plain",
+    };
+    let mut o = Map::new();
+    o.insert("data".into(), json!(""));
+    o.insert("_id".into(), get("_id"));
+    o.insert("path".into(), json!(hidden_doc_path(vault_path)));
+    if let Some(v) = stored.get("ctime") {
+        o.insert("ctime".into(), v.clone());
+    }
+    o.insert("mtime".into(), json!(now_ms));
+    o.insert("size".into(), json!(0));
+    if let Some(r) = stored.get("_rev") {
+        o.insert("_rev".into(), r.clone());
+    }
+    o.insert("children".into(), json!([]));
+    o.insert("datatype".into(), json!(datatype));
+    o.insert("deleted".into(), json!(true));
+    o.insert("type".into(), json!(datatype));
+    o.insert("eden".into(), stored.get("eden").cloned().unwrap_or_else(|| json!({})));
+    Value::Object(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_and_ids() {
+        assert_eq!(hidden_doc_path(".obsidian/app.json"), "i:.obsidian/app.json");
+        assert_eq!(
+            hidden_doc_id(".obsidian/Hotkeys.JSON", true),
+            "i:.obsidian/hotkeys.json"
+        );
+        assert_eq!(
+            hidden_doc_id(".obsidian/Hotkeys.JSON", false),
+            "i:.obsidian/Hotkeys.JSON"
+        );
+        assert_eq!(vault_path_of("i:.obsidian/x.json"), Some(".obsidian/x.json"));
+        assert_eq!(vault_path_of("ix:.obsidian/x.json"), None);
+        assert_eq!(vault_path_of("i:"), None);
+        assert!(in_config_dir(".obsidian/app.json"));
+        assert!(!in_config_dir(".obsidian"));
+        assert!(!in_config_dir(".obsidian/"));
+        assert!(!in_config_dir(".obsidianx/a"));
+        assert!(!in_config_dir("notes/.obsidian/a"));
+        assert_eq!(hidden_kind(".obsidian/app.json"), FileKind::Binary);
+        assert_eq!(hidden_kind(".obsidian/snippets/a.css"), FileKind::Plain);
+    }
+
+    #[test]
+    fn a_deletion_never_carries_conflicts() {
+        let stored = json!({"_id": "i:.obsidian/a.json", "_rev": "2-x", "path": "i:.obsidian/a.json",
+            "type": "newnote", "children": ["h:1"], "ctime": 5, "mtime": 6, "size": 3, "eden": {},
+            "_conflicts": ["2-y"]});
+        let d = hidden_deletion(&stored, ".obsidian/a.json", 9);
+        assert!(d.get("_conflicts").is_none());
+        assert_eq!(d["deleted"], json!(true));
+        assert_eq!(d["mtime"], json!(9));
+        assert_eq!(d["_rev"], json!("2-x"));
+    }
+}

@@ -15,6 +15,8 @@
 //   merge.json        base/left/right (+ mtimes) -> ConflictManager's automatic merge
 //                     (`.md` line merge, `.json`/`.canvas` object merge), or null
 //   line_diff.json    diff_match_patch line-mode diffs, as mergeSensibly computes them
+//   hidden_docs.json  Hidden File Sync documents (`i:` IDs, the stored entry, the
+//                     deletion), as the plugin stores them through commonlib; see hidden.mjs
 import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { createRequire } from "node:module";
@@ -25,6 +27,7 @@ import { HashManager } from "@vrtmrz/livesync-commonlib/hashing";
 import { generateIgnore } from "./ignore.mjs";
 import { generateSettings } from "./settings.mjs";
 import { generateCrypto } from "./crypto.mjs";
+import { generateHidden } from "./hidden.mjs";
 
 // compress.js is not in the package's export map; import it by file URL.
 const here = dirname(fileURLToPath(import.meta.url));
@@ -340,6 +343,7 @@ emit("splitter.json", splitOut);
 
 await generateIgnore(emit);
 await generateCrypto(emit);
+await generateHidden(emit, pkgDir);
 
 {
     const { extra, files } = await generateSettings();
