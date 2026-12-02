@@ -154,6 +154,8 @@ pub struct Selected {
     pub accept_unencrypted_content: bool,
     /// Vaults there was no telling apart (nothing was named).
     pub ambiguous: Vec<String>,
+    /// The vault's settings table (`[vault.NAME.settings]`; a profile has none).
+    pub settings: Option<livesync_model::settings::SettingsTable>,
 }
 
 /// What the command line says about where the settings are.
@@ -350,6 +352,7 @@ impl Setup {
                 passphrase_error: None,
                 accept_unencrypted_content: false,
                 ambiguous: vec![],
+                settings: None,
             })
         };
         let Some(cfg) = accounts else {
@@ -491,6 +494,7 @@ impl Setup {
             passphrase_error,
             accept_unencrypted_content: v.accept_unencrypted_content,
             ambiguous: vec![],
+            settings: v.settings.clone(),
         })
     }
 }
@@ -590,7 +594,10 @@ pub fn resolve(sel: &Selected, cfg: &FileConfig, dirs: &Dirs, need_remote: bool)
         concurrency: cfg.concurrency,
         scope: cfg.scope().map_err(|e| anyhow!(e))?,
         device_name: cfg.device_name.clone(),
-        what_syncs: what_syncs(cfg)?,
+        what_syncs: livesync_host::WhatSyncs {
+            settings: sel.settings.clone(),
+            ..what_syncs(cfg)?
+        },
         passphrase,
         accept_unencrypted_content: sel.accept_unencrypted_content,
     })
@@ -738,6 +745,18 @@ mod tests {
         let s = c.select(None, &o).unwrap();
         assert!(matches!(s.origin, Origin::Vault { .. }));
         assert_eq!(s.file.database.as_deref(), Some("d"));
+        let r = resolve(&s, &merged(s.file.clone(), &o), &c.dirs, false).unwrap();
+        assert!(r.what_syncs.settings.is_none());
+        // The vault's settings table reaches the engine the commands open.
+        write(
+            &c.config_file,
+            "[account.home]\nurl = \"https://couch.example.net\"\n\n[vault.default]\naccount = \"home\"\ndatabase = \"d\"\nfolder = \"/srv/d\"\n\n[vault.default.settings]\nmode = \"share\"\noff = [\"theme/*\"]\n",
+        );
+        let s = c.select(None, &o).unwrap();
+        let r = resolve(&s, &merged(s.file.clone(), &o), &c.dirs, false).unwrap();
+        let t = r.what_syncs.settings.expect("the table");
+        assert_eq!(t.default_mode(), livesync_model::settings::Mode::Share);
+        assert_eq!(t.off, vec!["theme/*".to_string()]);
     }
 
     #[test]

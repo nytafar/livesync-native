@@ -1567,6 +1567,7 @@ fn engine_with_index(
     ec.sync_only_regex = Some(w.sync_only_regex).filter(|s| !s.trim().is_empty());
     ec.sync_dot_paths = w.sync_dot_paths;
     ec.trash = w.trash;
+    ec.settings = w.settings;
     ec.allow_mass_delete = push.allow_mass_delete;
     ec.remove_out_of_scope_copies = push.remove_out_of_scope_copies;
     if let Some(q) = quiet {
