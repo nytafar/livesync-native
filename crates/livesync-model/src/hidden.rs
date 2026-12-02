@@ -38,11 +38,68 @@ pub fn vault_path_of(doc_path: &str) -> Option<&str> {
     doc_path.strip_prefix(HIDDEN_PREFIX).filter(|p| !p.is_empty())
 }
 
-/// Whether a vault path lies in the settings folder (`.obsidian/...`).
+/// Why a vault path is not safe to join under the vault folder, if it is
+/// not: empty or absolute, an empty, `.` or `..` segment, a NUL or a
+/// backslash (a separator on Windows, and never in a path upstream
+/// writes). Dot-names (`.hotreload`, `.github`) are fine.
+///
+/// Every path settings sync takes from a document passes this: anyone who
+/// can write to the database can put any `path` there.
+pub fn unsafe_path(vault_path: &str) -> Option<&'static str> {
+    if vault_path.is_empty() {
+        return Some("an empty path");
+    }
+    if vault_path.contains('\0') {
+        return Some("a NUL character");
+    }
+    if vault_path.contains('\\') {
+        return Some("a backslash");
+    }
+    if vault_path.starts_with('/') {
+        return Some("an absolute path");
+    }
+    for seg in vault_path.split('/') {
+        match seg {
+            "" => return Some("an empty segment"),
+            "." | ".." => return Some("a . or .. segment"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a vault path lies in the settings folder (`.obsidian/...`) and
+/// is safe to join under the vault ([`unsafe_path`]).
 pub fn in_config_dir(vault_path: &str) -> bool {
     vault_path
         .strip_prefix(CONFIG_DIR)
         .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+        && unsafe_path(vault_path).is_none()
+}
+
+/// What a hidden document's `path` and `_id` stand for in settings sync:
+/// `Ok(Some(vault path))` for a file under `.obsidian/` whose ID is the one
+/// its path maps to, `Ok(None)` for another hidden file (not settings), and
+/// `Err(why)` for one that must not be taken: an unsafe path, or an ID that
+/// is not its path's (`case_insensitive`: the database's ID rule).
+pub fn settings_path_of<'a>(
+    doc_id: &str,
+    doc_path: &'a str,
+    case_insensitive: bool,
+) -> Result<Option<&'a str>, String> {
+    let Some(vp) = doc_path.strip_prefix(HIDDEN_PREFIX) else {
+        return Ok(None);
+    };
+    if let Some(why) = unsafe_path(vp) {
+        return Err(format!("an unsafe path ({why})"));
+    }
+    if !in_config_dir(vp) {
+        return Ok(None);
+    }
+    if doc_id != hidden_doc_id(vp, case_insensitive) {
+        return Err("its ID is not the one its path maps to".into());
+    }
+    Ok(Some(vp))
 }
 
 /// How 1.0.53 stores a hidden file: `plain` for the plain-text names
@@ -157,6 +214,46 @@ mod tests {
         assert!(!in_config_dir("notes/.obsidian/a"));
         assert_eq!(hidden_kind(".obsidian/app.json"), FileKind::Binary);
         assert_eq!(hidden_kind(".obsidian/snippets/a.css"), FileKind::Plain);
+    }
+
+    #[test]
+    fn unsafe_paths_are_never_settings_paths() {
+        for p in [
+            ".obsidian/../../escaped.txt",
+            ".obsidian/plugins/x/../obsidian-livesync/data.json",
+            ".obsidian/./app.json",
+            ".obsidian/snippets/..",
+            ".obsidian//app.json",
+            ".obsidian/app.json/",
+            ".obsidian/a\\..\\..\\b",
+            ".obsidian/a\0b",
+            "/.obsidian/app.json",
+        ] {
+            assert!(unsafe_path(p).is_some() || !p.starts_with(CONFIG_DIR), "{p:?}");
+            assert!(!in_config_dir(p), "{p:?}");
+            let id = hidden_doc_id(p, true);
+            assert!(settings_path_of(&id, &hidden_doc_path(p), true).is_err(), "{p:?}");
+        }
+        // Dot-names are names.
+        for p in [
+            ".obsidian/plugins/x/.hotreload",
+            ".obsidian/.github/a.yml",
+            ".obsidian/snippets/..css",
+        ] {
+            assert_eq!(unsafe_path(p), None, "{p}");
+            assert!(in_config_dir(p), "{p}");
+        }
+        // Another hidden file: not settings, not refused.
+        assert_eq!(settings_path_of("i:.trash/a.md", "i:.trash/a.md", true), Ok(None));
+        assert_eq!(settings_path_of("a.md", "a.md", true), Ok(None));
+        // The ID must be its path's.
+        let p = ".obsidian/plugins/obsidian-livesync/data.json";
+        assert!(settings_path_of("i:.obsidian/app.json", &hidden_doc_path(p), true).is_err());
+        assert_eq!(
+            settings_path_of("i:.obsidian/hotkeys.json", "i:.obsidian/Hotkeys.json", true),
+            Ok(Some(".obsidian/Hotkeys.json"))
+        );
+        assert!(settings_path_of("i:.obsidian/hotkeys.json", "i:.obsidian/Hotkeys.json", false).is_err());
     }
 
     #[test]

@@ -529,6 +529,7 @@ fn print_details(r: &livesync_engine::settings::SettingsReport, pad: &str) {
             "off" => "off here",
             "not-a-file" => "not a regular file here",
             "not-a-plugin-list" => "not a list of plugin IDs",
+            "unsafe-path" => "an unsafe path, or an ID that is not its path's; never taken",
             other => other,
         };
         println!("{pad}not taken ({why}): {} file(s) ({})", paths.len(), some(paths));

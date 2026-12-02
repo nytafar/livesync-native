@@ -26,7 +26,8 @@ use crate::vaultfs::{self, Expect, RemoveOutcome, WriteError};
 use livesync_merge::settings::{give, is_json_path, same, take, Action, Give, RemoteDoc};
 use livesync_model::doc::{classify_doc, Classified};
 use livesync_model::hidden::{
-    hidden_deletion, hidden_entry, hidden_update, in_config_dir, vault_path_of, CONFIG_DIR, HIDDEN_PREFIX,
+    hidden_deletion, hidden_entry, hidden_update, in_config_dir, settings_path_of, vault_path_of, CONFIG_DIR,
+    HIDDEN_PREFIX,
 };
 use livesync_model::settings::{
     item_of, never_synced, plugin_list_pushable, project_plugin_list, Item, ItemKind, Mode, SettingsTable,
@@ -98,7 +99,7 @@ impl SettingsReport {
 
 /// Reasons for not taking a file that are worth a line every pass (`off`
 /// and never-synced paths are as asked, and shown by `settings ls`).
-const LOUD_SKIPS: [&str; 4] = ["too-large", "symlink", "not-a-file", "not-a-plugin-list"];
+const LOUD_SKIPS: [&str; 5] = ["too-large", "symlink", "not-a-file", "not-a-plugin-list", "unsafe-path"];
 
 /// The last settings pass, as `status` shows it (from the index).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +327,7 @@ impl Engine {
         let mut out: BTreeMap<String, FileDoc> = BTreeMap::new();
         let mut start = HIDDEN_PREFIX.to_string();
         let mut first = true;
+        let ci = self.ids_case_insensitive();
         loop {
             let rows = self
                 .inner
@@ -350,8 +352,16 @@ impl Engine {
                 };
                 match classify_doc(&doc) {
                     Classified::File(f) => {
-                        let Some(vp) = vault_path_of(&f.path).filter(|p| in_config_dir(p)) else {
-                            continue;
+                        // The one place a document becomes a path: a safe one
+                        // below `.obsidian/`, under the ID it maps to, or none.
+                        let vp = match settings_path_of(&f.id, &f.path, ci) {
+                            Ok(Some(vp)) => vp,
+                            Ok(None) => continue,
+                            Err(why) => {
+                                warn!("settings: {} ({}): {why}; never taken", f.id, f.path);
+                                self.settings_skip(&f.path, "unsafe-path");
+                                continue;
+                            }
                         };
                         if let Some(other) = out.get(vp) {
                             warn!(
@@ -740,6 +750,12 @@ impl Engine {
     /// Keep a copy of a local version about to be replaced or removed, in
     /// the state folder (`settings-kept/<time>/<path>`), and say so.
     fn keep_copy(&self, rel: &str, content: &[u8]) -> Result<()> {
+        // Only a settings path: anything else could land outside the state folder.
+        if !in_config_dir(rel) {
+            return Err(EngineError::Other(format!(
+                "settings: {rel:?}: not a settings path; not replaced"
+            )));
+        }
         let dir = self.inner.state_dir.join(KEPT_DIR).join(vaultfs::now_ms().to_string());
         let p = dir.join(rel);
         let res = p
@@ -1221,4 +1237,42 @@ pub fn local_settings_files(vault: &Path) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::EngineConfig;
+    use livesync_remote::{Couch, RemoteConfig};
+
+    fn engine(dir: &Path) -> Engine {
+        let couch = Couch::new(&RemoteConfig {
+            url: "http://127.0.0.1:9".into(),
+            database: "db".into(),
+            username: None,
+            password: None,
+        })
+        .unwrap();
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        Engine::open(couch, EngineConfig::new(vault, dir.join("state/index.sqlite"))).unwrap()
+    }
+
+    #[test]
+    fn a_kept_copy_never_leaves_the_kept_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        for rel in [
+            ".obsidian/../../../x.txt",
+            "../x.txt",
+            ".obsidian/a/../../../x.txt",
+            "/x.txt",
+        ] {
+            assert!(e.keep_copy(rel, b"x").is_err(), "{rel}");
+        }
+        assert!(!d.path().join("state").join(KEPT_DIR).exists());
+        assert!(!d.path().join("x.txt").exists() && !d.path().join("state/x.txt").exists());
+        e.keep_copy(".obsidian/app.json", b"a").unwrap();
+        assert_eq!(e.settings_report().kept.len(), 1);
+    }
 }

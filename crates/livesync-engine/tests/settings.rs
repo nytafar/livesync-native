@@ -487,6 +487,72 @@ async fn off_items_and_symlinks_are_never_written_or_read() {
 }
 
 #[tokio::test]
+async fn a_document_path_that_leaves_its_place_is_never_taken() {
+    let env = Env::new().await;
+    // Out of the vault.
+    env.put_hidden(".obsidian/../../escaped.txt", b"escaped\n");
+    // Into the credentials file, through another plugin's folder.
+    env.put_hidden_json(
+        ".obsidian/plugins/x/../obsidian-livesync/data.json",
+        &json!({"couchDB_PASSWORD": "theirs"}),
+    );
+    env.put_hidden(".obsidian/./snippets/dot.css", b"dot\n");
+    // A document whose ID is not the one its path maps to.
+    let chunked = chunk_file(".obsidian/snippets/a.css", b"a\n", &SplitParams::default());
+    let pieces: Vec<&str> = chunked.chunks.iter().map(|(_, d)| d.as_str()).collect();
+    let children = env.mock.put_chunks(&pieces);
+    let mut d = hidden_entry(".obsidian/snippets/a.css", &children, 1, chunked.size, true);
+    d["_id"] = json!(id(".obsidian/snippets/b.css"));
+    env.mock.put(d);
+    env.write(
+        ".obsidian/plugins/obsidian-livesync/data.json",
+        "{\"couchDB_PASSWORD\":\"mine\"}",
+    );
+    let e = env.engine(Some(table(None, &[], &[])));
+    e.pull_once().await.unwrap();
+    assert!(
+        !env.dir.path().join("escaped.txt").exists(),
+        "written outside the vault"
+    );
+    assert_eq!(
+        env.read(".obsidian/plugins/obsidian-livesync/data.json").unwrap(),
+        "{\"couchDB_PASSWORD\":\"mine\"}"
+    );
+    assert!(env.read(".obsidian/snippets/dot.css").is_none());
+    assert!(env.read(".obsidian/snippets/a.css").is_none());
+    assert!(env.read(".obsidian/snippets/b.css").is_none());
+    let r = e.settings_report();
+    assert_eq!(r.written, 0, "{r:?}");
+    assert_eq!(r.skipped.get("unsafe-path").map(|p| p.len()), Some(4), "{r:?}");
+    assert!(env.kept().is_empty());
+    assert!(!env.state().join(livesync_engine::settings::KEPT_DIR).exists());
+    drop(e);
+
+    // In `share`, the file such a path names is never read or pushed either.
+    let env = Env::new().await;
+    env.put_hidden(".obsidian/../outside.txt", b"remote\n");
+    std::fs::create_dir_all(env.vault()).unwrap();
+    std::fs::write(env.vault().join("outside.txt"), "secret\n").unwrap();
+    env.engine(share()).sync_once().await.unwrap();
+    std::fs::write(env.vault().join("outside.txt"), "secret, edited\n").unwrap();
+    let before = revisions(&env.mock);
+    env.engine(share()).sync_once().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(env.vault().join("outside.txt")).unwrap(),
+        "secret, edited\n"
+    );
+    assert_eq!(env.mock.content(&id(".obsidian/../outside.txt")).unwrap(), b"remote\n");
+    let after = revisions(&env.mock);
+    assert!(
+        after
+            .iter()
+            .filter(|(k, _)| k.starts_with("i:"))
+            .all(|(k, n)| before.get(k) == Some(n)),
+        "{after:?}"
+    );
+}
+
+#[tokio::test]
 async fn either_stored_type_is_read() {
     let env = Env::new().await;
     // An older plugin stored JSON as `plain`.

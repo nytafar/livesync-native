@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::hidden::CONFIG_DIR;
+use crate::hidden::{in_config_dir, unsafe_path, CONFIG_DIR};
 
 /// What kind of thing in `.obsidian/` an item is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -65,13 +65,15 @@ impl std::fmt::Display for Item {
 }
 
 /// The item a vault path under `.obsidian/` belongs to; `None` for any other
-/// path (and for `.obsidian` itself).
+/// path (and for `.obsidian` itself), and for a path that is not safe to
+/// join under the vault ([`unsafe_path`]: `..`, `.`, empty segments, NUL,
+/// backslash), so no caller can act on one.
 pub fn item_of(vault_path: &str) -> Option<Item> {
-    let rest = vault_path.strip_prefix(CONFIG_DIR)?.strip_prefix('/')?;
-    let segs: Vec<&str> = rest.split('/').collect();
-    if segs.iter().any(|s| s.is_empty()) {
+    if !in_config_dir(vault_path) {
         return None;
     }
+    let rest = vault_path.strip_prefix(CONFIG_DIR)?.strip_prefix('/')?;
+    let segs: Vec<&str> = rest.split('/').collect();
     let item = |kind, name: &str| {
         Some(Item {
             kind,
@@ -102,6 +104,9 @@ pub const PLUGIN_LIST: &str = ".obsidian/community-plugins.json";
 /// Why a path never syncs, whatever the table says; `None` when it may.
 /// Symlinks are the engine's to find (a local property, not the path's).
 pub fn never_synced(vault_path: &str) -> Option<&'static str> {
+    if unsafe_path(vault_path).is_some() {
+        return Some("an unsafe path (an empty, . or .. segment, a NUL or a backslash)");
+    }
     if vault_path.split('/').any(|s| s == "node_modules" || s == ".git") {
         return Some("a node_modules or .git folder");
     }
@@ -429,6 +434,22 @@ mod tests {
         assert_eq!(it(".obsidian//a"), "-");
         assert_eq!(it("notes/.obsidian/app.json"), "-");
         assert_eq!(it(".Obsidian/app.json"), "-");
+        // Paths that would leave the item, or the vault: no item at all.
+        for p in [
+            ".obsidian/../escaped.txt",
+            ".obsidian/plugins/x/../obsidian-livesync/data.json",
+            ".obsidian/./app.json",
+            ".obsidian/themes/..",
+            ".obsidian/snippets/a\\..\\b.css",
+            ".obsidian/a\0.json",
+        ] {
+            assert_eq!(it(p), "-", "{p:?}");
+            assert!(never_synced(p).is_some(), "{p:?}");
+        }
+        assert_eq!(it(".obsidian/plugins/x/.hotreload"), "plugin/x");
+        assert_eq!(it(".obsidian/.github/a.yml"), "other/.github");
+        assert_eq!(never_synced(".obsidian/plugins/x/.hotreload"), None);
+        assert_eq!(never_synced(".obsidian"), None, "the folder itself is entered");
     }
 
     #[test]
