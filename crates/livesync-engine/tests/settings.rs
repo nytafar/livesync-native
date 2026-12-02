@@ -320,6 +320,81 @@ async fn the_plugin_list_is_projected() {
 }
 
 #[tokio::test]
+async fn ids_hidden_here_leave_the_local_plugin_list() {
+    let env = Env::new().await;
+    // A follower whose list already enables LiveSync and a plugin off here.
+    env.write(
+        ".obsidian/community-plugins.json",
+        &pretty(&json!(["obsidian-livesync", "git", "mine"])),
+    );
+    env.put_hidden_json(
+        ".obsidian/community-plugins.json",
+        &json!(["obsidian-livesync", "dataview", "git"]),
+    );
+    let t = || Some(table(None, &["plugin/git"], &[]));
+    env.engine(t()).pull_once().await.unwrap();
+    // First contact: hidden IDs gone, the local-only one stays.
+    assert_eq!(
+        env.json(".obsidian/community-plugins.json"),
+        json!(["dataview", "mine"])
+    );
+    assert_eq!(env.kept().len(), 1, "the local version is kept aside");
+    // Turned on again locally (Obsidian, or a hand edit): gone at the next pass.
+    env.write(
+        ".obsidian/community-plugins.json",
+        &pretty(&json!(["dataview", "mine", "git"])),
+    );
+    env.engine(t()).pull_once().await.unwrap();
+    assert_eq!(
+        env.json(".obsidian/community-plugins.json"),
+        json!(["dataview", "mine"])
+    );
+    // A plugin off here that the remote list does not hold is a local matter.
+    env.write(
+        ".obsidian/community-plugins.json",
+        &pretty(&json!(["dataview", "mine", "calendar"])),
+    );
+    env.engine(Some(table(None, &["plugin/git", "plugin/calendar"], &[])))
+        .pull_once()
+        .await
+        .unwrap();
+    assert_eq!(
+        env.json(".obsidian/community-plugins.json"),
+        json!(["dataview", "mine", "calendar"])
+    );
+
+    // A vault that allows the plugin: its entry is left as it is.
+    let env = Env::new().await;
+    env.write(
+        ".obsidian/community-plugins.json",
+        &pretty(&json!(["obsidian-livesync", "git"])),
+    );
+    env.put_hidden_json(
+        ".obsidian/community-plugins.json",
+        &json!(["obsidian-livesync", "dataview", "git"]),
+    );
+    env.engine_with(t(), |c| c.allow_plugin = true)
+        .pull_once()
+        .await
+        .unwrap();
+    assert_eq!(
+        env.json(".obsidian/community-plugins.json"),
+        json!(["dataview", "obsidian-livesync"])
+    );
+    // ... and never added where it was not.
+    let env = Env::new().await;
+    env.put_hidden_json(
+        ".obsidian/community-plugins.json",
+        &json!(["obsidian-livesync", "dataview"]),
+    );
+    env.engine_with(t(), |c| c.allow_plugin = true)
+        .pull_once()
+        .await
+        .unwrap();
+    assert_eq!(env.json(".obsidian/community-plugins.json"), json!(["dataview"]));
+}
+
+#[tokio::test]
 async fn first_contact_keeps_local_only_keys_and_files() {
     let env = Env::new().await;
     env.write(".obsidian/app.json", &pretty(&json!({"mine": 1, "shared": 1})));

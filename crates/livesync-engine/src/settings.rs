@@ -31,7 +31,7 @@ use livesync_model::hidden::{
 use livesync_model::settings::{
     item_of, never_synced, plugin_list_pushable, project_plugin_list, Item, ItemKind, Mode, SettingsTable,
 };
-use livesync_model::settings::{LIVESYNC_PLUGIN_ID, PLUGIN_LIST};
+use livesync_model::settings::{without_hidden, LIVESYNC_PLUGIN_ID, PLUGIN_LIST};
 use livesync_model::FileDoc;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -425,9 +425,11 @@ impl Engine {
             }
         };
         // The plugin list: the remote side as this device sees it.
+        let mut projected_away: Vec<String> = Vec::new();
         let remote_eff = match (&remote_raw, path == PLUGIN_LIST) {
             (Some(r), true) => match project_plugin_list(r, projection_hides(table)) {
                 Some(p) => {
+                    projected_away = p.hidden.clone();
                     if !p.hidden.is_empty() {
                         debug!("settings: {path}: hiding {}", p.hidden.join(", "));
                     }
@@ -445,7 +447,31 @@ impl Engine {
         };
         let base_eff = base.as_ref().and_then(|b| b.content.as_deref());
         let json = is_json_path(&path);
-        let t = take(base_eff, local.as_deref(), remote_eff.as_deref(), json);
+        let mut t = take(base_eff, local.as_deref(), remote_eff.as_deref(), json);
+        // The projection applies to the result too: what it hides from the
+        // remote list does not stay enabled through the local list.
+        if !projected_away.is_empty() {
+            let after = match &t.action {
+                Action::Write(b) => Some(b.clone()),
+                Action::Keep => local.clone(),
+                Action::Remove => None,
+            };
+            let clean = after
+                .as_deref()
+                .and_then(|a| without_hidden(a, &projected_away, self.inner.cfg.allow_plugin));
+            if let Some(clean) = clean {
+                info!(
+                    "settings: {path}: hidden here, so left out of the local list: {}",
+                    projected_away.join(", ")
+                );
+                // The local version held entries the result does not.
+                t.local_lost |= local
+                    .as_deref()
+                    .is_some_and(|l| without_hidden(l, &projected_away, self.inner.cfg.allow_plugin).is_some());
+                t.action = Action::Write(clean);
+                t.composed = true;
+            }
+        }
         let record = |applied: Option<&[u8]>| -> Result<()> {
             let Some(d) = &doc else {
                 return self.with_index(|ix| ix.delete_settings_base(&path));

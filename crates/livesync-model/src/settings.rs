@@ -322,6 +322,30 @@ pub fn plugin_list_pushable(remote: Option<&[u8]>, local: &[u8], hide: impl Fn(&
     Ok(())
 }
 
+/// The plugin list after a pass: `result` without the IDs the projection
+/// hid from the remote list (`hidden`), so a local list never keeps
+/// enabling what is hidden here, on first contact as well. An ID only the
+/// local list has (the remote list does not hold it) is a local matter and
+/// stays. With `keep_livesync` (a vault that allows the plugin), an
+/// `obsidian-livesync` entry is left as it is. `None`: nothing to remove,
+/// or not a list of plugin IDs.
+pub fn without_hidden(result: &[u8], hidden: &[String], keep_livesync: bool) -> Option<Vec<u8>> {
+    let v: serde_json::Value = serde_json::from_slice(result).ok()?;
+    let list = v.as_array()?;
+    let mut keep = Vec::with_capacity(list.len());
+    let mut removed = false;
+    for e in list {
+        let id = e.as_str()?;
+        let hide = hidden.iter().any(|h| h == id) && !(keep_livesync && id == LIVESYNC_PLUGIN_ID);
+        if hide {
+            removed = true;
+        } else {
+            keep.push(id.to_string());
+        }
+    }
+    removed.then(|| serde_json::to_vec_pretty(&keep).expect("a list of strings serialises"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,6 +481,20 @@ mod tests {
         assert!(project_plugin_list(b"{\"a\":1}", |_| false).is_none());
         assert!(project_plugin_list(b"[1]", |_| false).is_none());
         assert!(project_plugin_list(b"not json", |_| false).is_none());
+    }
+
+    #[test]
+    fn hidden_ids_leave_the_local_list() {
+        let hidden = vec!["obsidian-livesync".to_string(), "git".to_string()];
+        let r = br#"["dataview","obsidian-livesync","git","mine"]"#;
+        assert_eq!(
+            without_hidden(r, &hidden, false).unwrap(),
+            b"[\n  \"dataview\",\n  \"mine\"\n]"
+        );
+        let kept: Vec<String> = serde_json::from_slice(&without_hidden(r, &hidden, true).unwrap()).unwrap();
+        assert_eq!(kept, ["dataview", "obsidian-livesync", "mine"]);
+        assert_eq!(without_hidden(br#"["dataview","mine"]"#, &hidden, false), None);
+        assert_eq!(without_hidden(b"{}", &hidden, false), None);
     }
 
     #[test]
