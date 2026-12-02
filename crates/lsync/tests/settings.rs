@@ -129,9 +129,20 @@ async fn settings_sync_through_the_cli() {
     assert_eq!(remote_json(&mock, ".obsidian/app.json"), json!({"theme": "dark"}));
     assert_eq!(hidden_ids(&mock).len(), 2);
 
+    // What the user sees: the override, and a snippet to push once shared.
+    let ls = m.ok(&["--vault", "notes", "settings", "ls"]);
+    assert!(ls.contains("config/app.json") && ls.contains("local override"), "{ls}");
+    let st = m.ok(&["--vault", "notes", "status"]);
+    assert!(st.contains("settings        last pass"), "{st}");
+    let v: Value = serde_json::from_str(&m.ok(&["--vault", "notes", "status", "--json"])).unwrap();
+    assert!(v["settings"]["last_pass_ms"].is_i64(), "{v}");
+
     // Snippets shared: the new one is pushed, the follow override is not.
     m.ok(&["--vault", "notes", "settings", "set", "share", "snippet/*"]);
-    m.ok(&["--vault", "notes", "sync"]);
+    let ls = m.ok(&["--vault", "notes", "settings", "ls"]);
+    assert!(ls.contains("snippet/mine.css") && ls.contains("to push"), "{ls}");
+    let out = m.ok(&["--vault", "notes", "sync"]);
+    assert!(out.contains("  settings         1 pushed"), "{out}");
     assert_eq!(
         mock.content(&hidden_doc_id(".obsidian/snippets/mine.css", true))
             .unwrap(),
@@ -147,6 +158,35 @@ async fn settings_sync_through_the_cli() {
     let out = m.ok(&["--vault", "notes", "settings", "publish"]);
     assert!(out.contains("published 1 file(s)"), "{out}");
     assert_eq!(remote_json(&mock, ".obsidian/app.json"), json!({"theme": "light"}));
+
+    // An item off here is still listed, from what the server had.
+    put_hidden(&mock, ".obsidian/themes/T/theme.css", "t {}\n");
+    let out = m.ok(&["--vault", "notes", "settings", "set", "off", "theme/*"]);
+    assert!(!out.contains("note:"), "{out}");
+    m.ok(&["--vault", "notes", "sync"]);
+    let ls = m.ok(&["--vault", "notes", "settings", "ls"]);
+    assert!(
+        ls.contains("theme/T") && ls.contains("off: not read or written here"),
+        "{ls}"
+    );
+    assert!(ls.contains("the server's settings as of the last sync"), "{ls}");
+    assert!(m.read(".obsidian/themes/T/theme.css").is_none());
+    // Patterns that cannot take effect say so.
+    let out = m.ok(&["--vault", "notes", "settings", "set", "follow", "theme/T"]);
+    assert!(out.contains("note: theme/T stays off"), "{out}");
+    let out = m.ok(&["--vault", "notes", "settings", "set", "share", "config/workspace.json"]);
+    assert!(out.contains("note: config/workspace.json is never synced"), "{out}");
+    let (code, _, err) = m.code(&["--vault", "notes", "settings", "set", "shar"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("unknown mode \"shar\""), "{err}");
+
+    // A .gitignore that names .obsidian/ keeps it out, and says so.
+    m.write(".gitignore", ".obsidian/\n");
+    m.ok(&["vault", "edit", "notes", "--use-ignore-files", "true"]);
+    let out = m.ok(&["--vault", "notes", "sync"]);
+    assert!(out.contains("ignored by .gitignore:1:.obsidian/"), "{out}");
+    let ls = m.ok(&["--vault", "notes", "settings", "ls"]);
+    assert!(ls.contains("ignored by .gitignore:1:.obsidian/"), "{ls}");
 
     // The plugin's data, with its credentials, never left this machine.
     assert!(hidden_ids(&mock).iter().all(|id| !id.contains("obsidian-livesync")));

@@ -115,19 +115,35 @@ fn below_symlink(vault: &Path, rel: &str) -> bool {
     false
 }
 
-/// The state of every item, from the vault folder and the index's bases.
-pub fn item_states(vault: &Path, index: Option<&Index>, table: &SettingsTable) -> Result<Vec<ItemState>> {
+/// The state of every item, from the vault folder, the index's bases and
+/// the vault's filters (what an ignore file or the ignore regex keeps out).
+pub fn item_states(
+    vault: &Path,
+    index: Option<&Index>,
+    table: &SettingsTable,
+    filters: Option<&livesync_engine::filters::Filters>,
+    max_size: Option<u64>,
+) -> Result<Vec<ItemState>> {
     let local = local_files(vault);
     let bases: BTreeMap<String, livesync_engine::index::SettingsBase> = match index {
         Some(ix) => ix.settings_bases()?.into_iter().map(|b| (b.path.clone(), b)).collect(),
         None => BTreeMap::new(),
     };
-    // Per item: file states.
-    let mut items: BTreeMap<Item, Vec<&'static str>> = BTreeMap::new();
+    // What the server listed at the last pass (live documents only).
+    let server: BTreeMap<String, livesync_engine::index::SettingsRemote> = match index {
+        Some(ix) => ix
+            .settings_remote()?
+            .into_iter()
+            .filter(|r| !r.deleted)
+            .map(|r| (r.path.clone(), r))
+            .collect(),
+        None => BTreeMap::new(),
+    };
+    // Per item: the states of its files.
+    let mut items: BTreeMap<Item, Vec<String>> = BTreeMap::new();
     let mut never: BTreeMap<Item, &'static str> = BTreeMap::new();
     let mut files: BTreeMap<Item, usize> = BTreeMap::new();
-    let mut hidden: Vec<String> = Vec::new();
-    let paths: std::collections::BTreeSet<&String> = local.keys().chain(bases.keys()).collect();
+    let paths: std::collections::BTreeSet<&String> = local.keys().chain(bases.keys()).chain(server.keys()).collect();
     for path in paths {
         let Some(item) = item_of(path) else { continue };
         let here = local.get(path);
@@ -141,25 +157,66 @@ pub fn item_states(vault: &Path, index: Option<&Index>, table: &SettingsTable) -
             }
             continue;
         }
+        let share = table.mode_of(&item) == Mode::Share;
         let base = bases.get(path);
-        let state = match (here, base) {
-            (Some(Found::Symlink), _) => "symlink",
-            _ if below_symlink(vault, path) => "symlink",
-            (Some(Found::File(l)), Some(b)) => match &b.content {
-                Some(c) if same(l, c, is_json_path(path)) => "in sync",
-                Some(_) => "local override",
-                None => "local only",
-            },
-            (Some(Found::File(_)), None) => "local only",
-            (None, Some(b)) if b.content.is_some() => "removed here",
-            (None, _) => continue,
+        let on_server = server.get(path);
+        let size_here = match here {
+            Some(Found::File(b)) => Some(b.len() as u64),
+            _ => None,
         };
+        let too_large = max_size.and_then(|m| {
+            [size_here, on_server.map(|r| r.size)]
+                .into_iter()
+                .flatten()
+                .find(|n| *n > m)
+                .map(|n| (n, m))
+        });
+        let taken = base.is_some_and(|b| on_server.is_none_or(|r| r.rev == b.rev));
+        let state: String = if let Some(by) = filters.and_then(|f| f.settings_exclusion(path)) {
+            format!("ignored by {by}")
+        } else if let Some((n, m)) = too_large {
+            format!(
+                "over the size limit ({n} bytes; max_size_mb is {} MB)",
+                m / (1024 * 1024)
+            )
+        } else if on_server.is_some() && !taken {
+            "on the server, not taken yet".into()
+        } else {
+            match (here, base) {
+                (Some(Found::Symlink), _) => "symlink".into(),
+                _ if below_symlink(vault, path) => "symlink".into(),
+                (Some(Found::File(l)), Some(b)) => match &b.content {
+                    Some(c) if same(l, c, is_json_path(path)) => "in sync".into(),
+                    Some(_) if share => "to push".into(),
+                    Some(_) => "local override".into(),
+                    // Deleted on the server: kept here, never pushed back
+                    // unless it changes here.
+                    None => "local only".into(),
+                },
+                (Some(Found::File(_)), None) if share => "to push".into(),
+                (Some(Found::File(_)), None) => "local only".into(),
+                (None, Some(b)) if b.content.is_some() && share => "to delete on the server".into(),
+                (None, Some(b)) if b.content.is_some() => "removed here".into(),
+                (None, _) => continue,
+            }
+        };
+        let mut state = state;
         if path == PLUGIN_LIST {
-            if let Some(p) = base
+            let hidden = base
                 .and_then(|b| b.remote.as_deref())
                 .and_then(|r| project_plugin_list(r, |id| plugin_off(table, id)))
-            {
-                hidden = p.hidden;
+                .map(|p| p.hidden)
+                .unwrap_or_default();
+            if !hidden.is_empty() {
+                if state == "to push" {
+                    state = "local override".into();
+                }
+                state = format!(
+                    "{state}; read-only here (the list hides {} plugin{}: {})",
+                    hidden.len(),
+                    if hidden.len() == 1 { "" } else { "s" },
+                    hidden.join(", ")
+                );
             }
         }
         items.entry(item).or_default().push(state);
@@ -170,28 +227,33 @@ pub fn item_states(vault: &Path, index: Option<&Index>, table: &SettingsTable) -
     let mut out = Vec::new();
     for (item, states) in items {
         let mode = table.mode_of(&item);
+        let has = |p: &str| states.iter().any(|s| s.starts_with(p));
         let state = if let Some(why) = never.get(&item) {
             format!("never synced: {why}")
         } else if mode == Mode::Off {
             "off: not read or written here".to_string()
-        } else if states.contains(&"symlink") {
+        } else if has("symlink") {
             "never synced: a symlink here (never replaced, never read)".to_string()
+        } else if let Some(s) = states.iter().find(|s| s.starts_with("ignored by ")) {
+            s.clone()
+        } else if let Some(s) = states.iter().find(|s| s.starts_with("over the size limit")) {
+            s.clone()
+        } else if let Some(s) = states.iter().find(|s| s.contains("read-only here")) {
+            s.clone()
         } else {
-            let mut s = ["local override", "removed here", "local only", "in sync"]
-                .into_iter()
-                .find(|s| states.contains(s))
-                .unwrap_or("in sync")
-                .to_string();
-            if item.kind == ItemKind::Config
-                && format!("{CONFIG_DIR}/{}", item.name) == PLUGIN_LIST
-                && !hidden.is_empty()
-            {
-                s.push_str(&format!(
-                    "; hidden here: {} (read-only on this device)",
-                    hidden.join(", ")
-                ));
-            }
-            s
+            [
+                "on the server, not taken yet",
+                "to push",
+                "to delete on the server",
+                "local override",
+                "removed here",
+                "local only",
+                "in sync",
+            ]
+            .into_iter()
+            .find(|s| has(s))
+            .unwrap_or("in sync")
+            .to_string()
         };
         out.push(ItemState {
             item: item.to_string(),
@@ -201,6 +263,45 @@ pub fn item_states(vault: &Path, index: Option<&Index>, table: &SettingsTable) -
         });
     }
     Ok(out)
+}
+
+/// How long ago `ms` (since the epoch) was, roughly.
+fn age(ms: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(ms);
+    let s = (now - ms).max(0) / 1000;
+    match s {
+        0..=89 => format!("{s} s ago"),
+        90..=5399 => format!("{} min ago", s / 60),
+        5400..=129_599 => format!("{} h ago", s / 3600),
+        _ => format!("{} days ago", s / 86_400),
+    }
+}
+
+/// The vault's filters now (ignore files read from disk), with the case
+/// rule the index adopted; `None` when they cannot be built.
+fn vault_filters(
+    v: &livesync_host::config::Vault,
+    folder: &Path,
+    ix: Option<&Index>,
+) -> Option<livesync_engine::filters::Filters> {
+    let w = v.what_syncs().ok()?;
+    let case_sensitive = ix
+        .and_then(|ix| ix.get_meta("adopted_tweaks").ok().flatten())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|t| t.get("handleFilenameCaseSensitive").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    livesync_engine::filters::FilterSettings {
+        use_ignore_files: w.use_ignore_files,
+        ignore_files: w.ignore_files,
+        ignore_regex: v.ignore_regex.clone().filter(|s| !s.trim().is_empty()),
+        sync_only_regex: Some(w.sync_only_regex).filter(|s| !s.trim().is_empty()),
+        sync_dot_paths: w.sync_dot_paths,
+    }
+    .for_vault(folder, case_sensitive)
+    .ok()
 }
 
 fn plugin_off(table: &SettingsTable, id: &str) -> bool {
@@ -292,14 +393,23 @@ pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: Se
             } else {
                 None
             };
-            let states = item_states(&v.folder_path(&ctx.dirs), ix.as_ref(), t)?;
+            let folder = v.folder_path(&ctx.dirs);
+            let filters = vault_filters(v, &folder, ix.as_ref());
+            let max_size = v.max_size_mb.filter(|m| *m > 0).map(|m| m * 1024 * 1024);
+            let states = item_states(&folder, ix.as_ref(), t, filters.as_ref(), max_size)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&states)?);
                 return Ok(0);
             }
             println!("settings of vault {name}: {} by default", t.default_mode().as_str());
-            if ix.is_none() {
-                println!("  (no index yet: nothing taken from the server so far)");
+            let seen = ix
+                .as_ref()
+                .and_then(|ix| ix.settings_remote().ok())
+                .and_then(|r| r.iter().map(|r| r.seen_ms).max());
+            match (&ix, seen) {
+                (None, _) => println!("  (no index yet: nothing taken from the server so far)"),
+                (Some(_), None) => println!("  (the server's settings not listed yet: run a sync)"),
+                (Some(_), Some(ms)) => println!("  (the server's settings as of the last sync, {})", age(ms)),
             }
             let w = states.iter().map(|s| s.item.len()).max().unwrap_or(4).max(4);
             for s in &states {
@@ -354,13 +464,95 @@ fn publish(
     } else {
         println!("published {} file(s) to the server", r.pushed);
     }
-    for (why, n) in &r.not_pushed {
-        println!("  not published ({n}): {why}");
-    }
-    for (by, n) in &r.ignored {
-        println!("  ignored ({n}): by {by}");
-    }
+    print_details(&r, "  ");
     Ok(0)
+}
+
+/// Paths, shortened to the first few.
+fn some(paths: &std::collections::BTreeSet<String>) -> String {
+    const SHOWN: usize = 3;
+    let mut v: Vec<&str> = paths.iter().map(String::as_str).take(SHOWN).collect();
+    if paths.len() > SHOWN {
+        v.push("...");
+    }
+    v.join(", ")
+}
+
+/// The settings part of `pull` and `sync`: one summary line, then what was
+/// kept aside, hidden, ignored (and by what) or not pushed (and why).
+pub fn print_report(r: &livesync_engine::settings::SettingsReport) {
+    println!("  settings         {}", summary(r));
+    print_details(r, "                   ");
+}
+
+fn summary(r: &livesync_engine::settings::SettingsReport) -> String {
+    let mut parts = Vec::new();
+    let taken = r.written.saturating_sub(r.merged);
+    for (n, what) in [
+        (taken, "taken"),
+        (r.merged, "merged"),
+        (r.removed, "removed"),
+        (r.pushed, "pushed"),
+        (r.deleted, "deletions pushed"),
+        (r.retry, "to retry"),
+    ] {
+        if n > 0 {
+            parts.push(format!("{n} {what}"));
+        }
+    }
+    if parts.is_empty() {
+        "nothing to do".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn print_details(r: &livesync_engine::settings::SettingsReport, pad: &str) {
+    for k in &r.kept {
+        println!("{pad}local version kept aside: {k}");
+    }
+    if !r.hidden.is_empty() {
+        println!(
+            "{pad}plugin list hides {} here ({}); the list is read-only on this device",
+            r.hidden.len(),
+            r.hidden.join(", ")
+        );
+    }
+    for (by, paths) in &r.ignored {
+        println!("{pad}ignored by {by}: {} file(s) ({})", paths.len(), some(paths));
+    }
+    for (why, paths) in &r.skipped {
+        let why = match why.as_str() {
+            "too-large" => "over the size limit",
+            "symlink" => "a symlink here",
+            "never-synced" => "never synced",
+            "off" => "off here",
+            "not-a-file" => "not a regular file here",
+            "not-a-plugin-list" => "not a list of plugin IDs",
+            other => other,
+        };
+        println!("{pad}not taken ({why}): {} file(s) ({})", paths.len(), some(paths));
+    }
+    for (why, paths) in &r.not_pushed {
+        println!("{pad}not pushed ({why}): {}", some(paths));
+    }
+}
+
+/// The settings lines of `lsync status`.
+pub fn print_status(st: &livesync_engine::settings::SettingsStatus, fmt_ms: impl Fn(Option<i64>) -> String) {
+    println!(
+        "settings        last pass {}: {}",
+        fmt_ms(st.last_pass_ms),
+        summary(&st.last)
+    );
+    print_details(&st.last, "                ");
+    if st.changed_since_obsidian {
+        println!(
+            "                settings changed here ({}) after Obsidian last saved its workspace ({}): reopen Obsidian to load them",
+            fmt_ms(st.written_ms),
+            fmt_ms(st.obsidian_saved_ms)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -392,15 +584,111 @@ mod tests {
         w(".obsidian/plugins/git/node_modules/a/b.js", "x");
         w(".obsidian/snippets/a.css", "x");
         std::os::unix::fs::symlink(v.join(".obsidian/plugins/git"), v.join(".obsidian/plugins/dev")).unwrap();
-        let s = item_states(v, None, &table(&["plugin/git"], &["snippet/*"])).unwrap();
+        let s = item_states(v, None, &table(&["plugin/git"], &["snippet/*"]), None, None).unwrap();
         let get = |i: &str| s.iter().find(|x| x.item == i).unwrap_or_else(|| panic!("{i}: {s:?}"));
         assert_eq!(get("config/app.json").state, "local only");
         assert!(get("config/workspace.json").state.starts_with("never synced"));
         assert!(get("plugin-data/obsidian-livesync").state.starts_with("never synced"));
         assert!(get("plugin/git").state.starts_with("off"));
         assert_eq!(get("plugin/git").files, 1, "node_modules is not entered");
-        assert_eq!(get("snippet/a.css").state, "local only");
+        assert_eq!(get("snippet/a.css").state, "to push");
         assert_eq!(get("snippet/a.css").mode, "share");
         assert!(get("other/plugins").state.contains("symlink"), "{s:?}");
+    }
+
+    #[test]
+    fn states_against_the_bases_and_the_filters() {
+        use livesync_engine::index::SettingsBase;
+        let d = tempfile::tempdir().unwrap();
+        let v = d.path().join("vault");
+        let w = |rel: &str, s: &str| {
+            let p = v.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, s).unwrap();
+        };
+        let ix = Index::open(&d.path().join("index.sqlite")).unwrap();
+        let base = |path: &str, content: &str| {
+            ix.set_settings_base(&SettingsBase {
+                path: path.into(),
+                doc_id: format!("i:{path}"),
+                rev: "1-a".into(),
+                remote: Some(content.as_bytes().to_vec()),
+                content: Some(content.as_bytes().to_vec()),
+                seen_ms: 1,
+            })
+            .unwrap();
+        };
+        // Same value, another layout: in sync. Changed: an override (follow) or to push (share).
+        w(".obsidian/app.json", "{\n  \"a\": 1\n}");
+        base(".obsidian/app.json", r#"{"a":1}"#);
+        w(".obsidian/hotkeys.json", r#"{"k":2}"#);
+        base(".obsidian/hotkeys.json", r#"{"k":1}"#);
+        w(".obsidian/appearance.json", r#"{"x":2}"#);
+        base(".obsidian/appearance.json", r#"{"x":1}"#);
+        base(".obsidian/snippets/gone.css", "g");
+        // The remote list names a plugin that is off here: read-only.
+        w(".obsidian/community-plugins.json", r#"["dataview","calendar"]"#);
+        base(".obsidian/community-plugins.json", r#"["dataview","git"]"#);
+        // Kept out by the vault's .gitignore.
+        w(".gitignore", "themes/\n.obsidian/themes/\n");
+        w(".obsidian/themes/Minimal/theme.css", "t");
+        let f = livesync_engine::filters::FilterSettings {
+            use_ignore_files: true,
+            ignore_files: vec![".gitignore".into()],
+            ignore_regex: None,
+            sync_only_regex: None,
+            sync_dot_paths: vec![],
+        }
+        .for_vault(&v, false)
+        .unwrap();
+        let t = SettingsTable {
+            mode: None,
+            off: vec!["plugin/git".into()],
+            follow: vec![],
+            share: vec![
+                "config/hotkeys.json".into(),
+                "snippet/*".into(),
+                "config/community-plugins.json".into(),
+            ],
+        };
+        // What the server listed: one taken, one this device never took,
+        // one too large, one off.
+        let seen = |path: &str, rev: &str, size: u64| livesync_engine::index::SettingsRemote {
+            path: path.into(),
+            doc_id: format!("i:{path}"),
+            rev: rev.into(),
+            size,
+            deleted: false,
+            seen_ms: 1,
+        };
+        ix.set_settings_remote(&[
+            seen(".obsidian/app.json", "1-a", 7),
+            seen(".obsidian/snippets/new.css", "1-b", 5),
+            seen(".obsidian/snippets/huge.css", "1-c", 50 << 20),
+            seen(".obsidian/plugins/git/main.js", "1-d", 5),
+        ])
+        .unwrap();
+        let s = item_states(&v, Some(&ix), &t, Some(&f), Some(10 << 20)).unwrap();
+        let get = |i: &str| {
+            s.iter()
+                .find(|x| x.item == i)
+                .unwrap_or_else(|| panic!("{i}: {s:?}"))
+                .state
+                .clone()
+        };
+        assert_eq!(get("config/app.json"), "in sync");
+        assert_eq!(get("config/hotkeys.json"), "to push");
+        assert_eq!(get("config/appearance.json"), "local override");
+        assert_eq!(get("snippet/gone.css"), "to delete on the server");
+        let l = get("config/community-plugins.json");
+        assert!(
+            l.starts_with("local override; read-only here (the list hides 1 plugin: git)"),
+            "{l}"
+        );
+        assert_eq!(get("snippet/new.css"), "on the server, not taken yet");
+        assert!(get("snippet/huge.css").starts_with("over the size limit (52428800 bytes; max_size_mb is 10 MB)"));
+        assert!(get("plugin/git").starts_with("off"));
+        let th = get("theme/Minimal");
+        assert!(th.starts_with("ignored by .gitignore:2:.obsidian/themes/"), "{th}");
     }
 }

@@ -554,6 +554,8 @@ pub struct PullReport {
     /// Local edits that landed while a remote change was being written, put back.
     pub restored_edits: u64,
     pub elapsed_ms: u64,
+    /// Settings sync's report, for a vault with a settings table.
+    pub settings: Option<crate::settings::SettingsReport>,
 }
 
 impl PullReport {
@@ -585,6 +587,7 @@ impl PullReport {
             chunk_id_mismatches: self.chunk_id_mismatches - before.chunk_id_mismatches,
             restored_edits: self.restored_edits - before.restored_edits,
             elapsed_ms: 0,
+            settings: None,
         }
     }
 }
@@ -660,6 +663,8 @@ pub struct Status {
     /// The last push-back of files a rebuilt or refetched database lacked:
     /// `<ms> <count> <description and paths>`.
     pub rebuild_orphans: Option<String>,
+    /// Settings sync's last pass (`None`: none ran on this index).
+    pub settings: Option<crate::settings::SettingsStatus>,
 }
 
 #[derive(Debug, Clone)]
@@ -775,6 +780,8 @@ pub(crate) struct Inner {
     /// A settings pass is owed (`settings.rs`).
     pub(crate) settings_owed: AtomicBool,
     pub(crate) settings_report: Mutex<crate::settings::SettingsReport>,
+    /// The current settings pass's report.
+    pub(crate) settings_pass: Mutex<crate::settings::SettingsReport>,
     // Fields drop in declaration order: the vault lock goes before the state
     // lock, and the state lock last of all, so whoever waits for the state
     // lock (the FFI host restarting a profile) finds the vault free too.
@@ -1045,6 +1052,7 @@ impl Engine {
                 may_write: AtomicBool::new(false),
                 settings_owed: AtomicBool::new(true),
                 settings_report: Mutex::new(Default::default()),
+                settings_pass: Mutex::new(Default::default()),
                 _vault_lock: vault_lock,
                 _state_lock: state_lock,
             }),
@@ -1115,6 +1123,7 @@ impl Engine {
 
     pub(crate) fn reset_report(&self) {
         *self.inner.report.lock().unwrap() = PullReport::default();
+        *self.inner.settings_report.lock().unwrap() = Default::default();
     }
 
     pub(crate) fn with_index<T>(&self, f: impl FnOnce(&Index) -> rusqlite::Result<T>) -> Result<T> {
@@ -1941,6 +1950,7 @@ impl Engine {
         let mut rep = self.report();
         rep.elapsed_ms = start.elapsed().as_millis() as u64;
         rep.pending = self.with_index(|ix| ix.pending(None))?.len() as u64;
+        rep.settings = self.settings_table().map(|_| self.settings_report());
         Ok(rep)
     }
 
@@ -3351,6 +3361,7 @@ impl Engine {
         self.retry_pending(true).await?;
         self.with_index(|ix| ix.set_meta(meta::LAST_PULL, &vaultfs::now_ms().to_string()))?;
         let mut pull = self.report();
+        pull.settings = self.settings_table().map(|_| self.settings_report());
         pull.elapsed_ms = start.elapsed().as_millis() as u64;
         pull.pending = self.with_index(|ix| ix.pending(None))?.len() as u64;
         Ok(SyncReport { pull, push })
@@ -4039,6 +4050,7 @@ pub fn status_from_index(ix: &Index, vault: &Path, index_path: &Path) -> Result<
             .get_meta(meta::ORPHANS)?
             .and_then(|s| serde_json::from_str::<crate::push::OrphanRecord>(&s).ok())
             .map(|r| r.describe()),
+        settings: crate::settings::settings_status(ix, vault)?,
     })
 }
 

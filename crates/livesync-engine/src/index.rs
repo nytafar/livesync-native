@@ -280,6 +280,14 @@ CREATE TABLE IF NOT EXISTS revisions (
     PRIMARY KEY (doc_id, rev)
 );
 CREATE INDEX IF NOT EXISTS revisions_path ON revisions(path, seen_ms);
+CREATE TABLE IF NOT EXISTS settings_remote (
+  path TEXT PRIMARY KEY,
+  doc_id TEXT NOT NULL,
+  rev TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  deleted INTEGER NOT NULL,
+  seen_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings_base (
     path    TEXT PRIMARY KEY,
     doc_id  TEXT NOT NULL,
@@ -290,10 +298,24 @@ CREATE TABLE IF NOT EXISTS settings_base (
 );
 "#;
 
+/// One `i:` document under `.obsidian/` as the last settings pass listed it
+/// (for `lsync settings ls`: what the server has, taken here or not).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsRemote {
+    /// Vault path (`.obsidian/app.json`).
+    pub path: String,
+    pub doc_id: String,
+    pub rev: String,
+    pub size: u64,
+    pub deleted: bool,
+    /// When the pass that listed it ran.
+    pub seen_ms: i64,
+}
+
 /// Settings sync's base for one path under `.obsidian/`: the remote content
-/// this device last applied (or found already in place), and the revision
-/// it came from. An index without settings sync has none; an older lsync
-/// leaves the table alone.
+/// this device last applied or pushed (or found already in place), and the
+/// revision it came from. An index without settings sync has none; an older
+/// lsync leaves the table alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsBase {
     /// Vault path (`.obsidian/app.json`).
@@ -607,6 +629,38 @@ impl Index {
     }
 
     /// Settings sync's bases, one per path under `.obsidian/`.
+    /// What the server listed under `.obsidian/` at the last settings pass.
+    pub fn settings_remote(&self) -> rusqlite::Result<Vec<SettingsRemote>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT path, doc_id, rev, size, deleted, seen_ms FROM settings_remote ORDER BY path")?;
+        let rows = st.query_map([], |r| {
+            Ok(SettingsRemote {
+                path: r.get(0)?,
+                doc_id: r.get(1)?,
+                rev: r.get(2)?,
+                size: r.get::<_, i64>(3)? as u64,
+                deleted: r.get(4)?,
+                seen_ms: r.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Replace the record of what the server lists.
+    pub fn set_settings_remote(&self, rows: &[SettingsRemote]) -> rusqlite::Result<()> {
+        self.atomically(|ix| {
+            ix.conn.execute("DELETE FROM settings_remote", [])?;
+            for r in rows {
+                ix.conn.execute(
+                    "INSERT INTO settings_remote(path, doc_id, rev, size, deleted, seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![r.path, r.doc_id, r.rev, r.size as i64, r.deleted, r.seen_ms],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn settings_bases(&self) -> rusqlite::Result<Vec<SettingsBase>> {
         let mut st = self
             .conn

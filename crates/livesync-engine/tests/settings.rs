@@ -482,8 +482,8 @@ async fn off_items_and_symlinks_are_never_written_or_read() {
         .is_symlink());
     let r = e.settings_report();
     assert_eq!(r.written, 0, "{r:?}");
-    assert_eq!(r.skipped.get("symlink"), Some(&3), "{r:?}");
-    assert_eq!(r.skipped.get("off"), Some(&1), "{r:?}");
+    assert_eq!(r.skipped.get("symlink").map(|p| p.len()), Some(3), "{r:?}");
+    assert_eq!(r.skipped.get("off").map(|p| p.len()), Some(1), "{r:?}");
 }
 
 #[tokio::test]
@@ -544,7 +544,13 @@ async fn the_ignore_regex_applies_and_sync_only_does_not() {
     e.pull_once().await.unwrap();
     assert_eq!(env.json(".obsidian/app.json"), json!({"a": 1}));
     assert!(env.read(".obsidian/hotkeys.json").is_none());
-    assert_eq!(e.settings_report().ignored.get("ignore_regex: hotkeys"), Some(&1));
+    assert_eq!(
+        e.settings_report()
+            .ignored
+            .get("ignore_regex: hotkeys")
+            .map(|p| p.len()),
+        Some(1)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -698,8 +704,11 @@ async fn nothing_is_pushed_onto_open_conflicts() {
     e.sync_once().await.unwrap();
     assert_eq!(revisions(&env.mock), before);
     assert_eq!(
-        e.settings_report().not_pushed.get("open conflicts on the remote"),
-        Some(&1)
+        e.settings_report()
+            .not_pushed
+            .get("open conflicts on the remote")
+            .map(|p| p.len()),
+        Some(1)
     );
 }
 
@@ -940,7 +949,11 @@ async fn mass_deletions_are_held() {
     e.sync_once().await.unwrap();
     let r = e.settings_report();
     assert_eq!(r.deleted, 0, "{r:?}");
-    assert_eq!(r.not_pushed.get("deletion held: 7 at once"), Some(&7), "{r:?}");
+    assert_eq!(
+        r.not_pushed.get("deletion held: 7 at once").map(|p| p.len()),
+        Some(7),
+        "{r:?}"
+    );
     drop(e);
     // A few at a time: pushed.
     for i in 2..7 {
@@ -984,4 +997,47 @@ async fn the_daemon_gives_settings_changes_and_the_workspace_never_wakes_it() {
     assert!(env.mock.doc(&id(".obsidian/workspace.json")).is_none());
     tx.send(true).unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn an_ignore_file_that_names_the_config_folder_is_reported_with_its_line() {
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/app.json", &json!({"a": 1}));
+    env.put_hidden(".obsidian/snippets/x.css", b"x\n");
+    env.write(".gitignore", "node_modules/\n.obsidian/\n");
+    let e = env.engine_with(share(), |c| {
+        c.use_ignore_files = true;
+        c.ignore_files = vec![".gitignore".into()];
+    });
+    let rep = e.sync_once().await.unwrap();
+    assert!(env.read(".obsidian/app.json").is_none());
+    let s = rep.pull.settings.expect("a settings report");
+    let (by, paths) = s.ignored.iter().next().expect("ignored, with why");
+    assert!(by.starts_with(".gitignore:2:.obsidian/"), "{by}");
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    // The status says so too, from the index.
+    let st = e.status().unwrap().settings.expect("settings in the status");
+    assert!(st.last.ignored.keys().any(|k| k.starts_with(".gitignore:2:")), "{st:?}");
+    assert!(st.last_pass_ms.is_some());
+    // Without a table: no settings report at all.
+    drop(e);
+    let rep = env.engine(None).sync_once().await.unwrap();
+    assert!(rep.pull.settings.is_none());
+}
+
+#[tokio::test]
+async fn the_status_tells_settings_written_after_obsidian_last_saved_its_workspace() {
+    let env = Env::new().await;
+    env.write(".obsidian/workspace.json", "{}");
+    std::thread::sleep(Duration::from_millis(20));
+    env.put_hidden_json(".obsidian/app.json", &json!({"a": 1}));
+    let e = env.engine(Some(table(None, &[], &[])));
+    e.pull_once().await.unwrap();
+    let st = e.status().unwrap().settings.unwrap();
+    assert!(st.changed_since_obsidian, "{st:?}");
+    assert_eq!(st.last.written, 1);
+    // Obsidian ran since and saved its workspace.
+    std::thread::sleep(Duration::from_millis(20));
+    env.write(".obsidian/workspace.json", "{\"x\":1}");
+    assert!(!e.status().unwrap().settings.unwrap().changed_since_obsidian);
 }

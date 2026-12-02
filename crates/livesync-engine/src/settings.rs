@@ -33,7 +33,7 @@ use livesync_model::settings::{
 };
 use livesync_model::settings::{without_hidden, LIVESYNC_PLUGIN_ID, PLUGIN_LIST};
 use livesync_model::FileDoc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -43,13 +43,18 @@ use tracing::{debug, info, warn};
 /// Where the copies of replaced local versions go, in the state folder.
 pub const KEPT_DIR: &str = "settings-kept";
 
-/// What the settings passes of this engine did.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+/// What settings passes did: this session's (`Engine::settings_report`, in
+/// the pull report), and the last pass's (kept in the index for `status`).
+/// Paths left alone are listed by why, each once however many passes saw it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SettingsReport {
     /// Passes run.
     pub passes: u64,
     /// Local files written (the remote's or a merge).
     pub written: u64,
+    /// Local files written with a merge of both sides (also in `written`).
+    pub merged: u64,
     /// Local files removed after a remote deletion.
     pub removed: u64,
     /// Files whose remote version is already in place (or kept as a local
@@ -57,28 +62,126 @@ pub struct SettingsReport {
     pub taken: u64,
     /// Copies of replaced local versions, by path in the state folder.
     pub kept: Vec<String>,
-    /// Files left alone, by why (`off`, `never-synced`, `symlink`, ...).
-    pub skipped: BTreeMap<String, u64>,
-    /// Files to try again at the next pass (a local edit raced the write,
-    /// a chunk was missing, an I/O error).
-    pub retry: u64,
-    /// Files kept out by an ignore file or the ignore regex, by what (the
-    /// file, line and pattern, or the regex rule).
-    pub ignored: BTreeMap<String, u64>,
-    /// Local files written with a merge of both sides (also in `written`).
-    pub merged: u64,
     /// Plugins the projected `community-plugins.json` hides here.
     pub hidden: Vec<String>,
     /// Files pushed (changed or new).
     pub pushed: u64,
     /// Deletions pushed.
     pub deleted: u64,
+    /// Files left alone when taking, by why (`off`, `never-synced`,
+    /// `symlink`, ...): the paths.
+    pub skipped: BTreeMap<String, BTreeSet<String>>,
+    /// Files kept out by an ignore file or the ignore regex, by what (the
+    /// file, line and pattern, or the regex rule): the paths.
+    pub ignored: BTreeMap<String, BTreeSet<String>>,
     /// `share` files not pushed, by why (open conflicts, the remote moved,
-    /// a read-only plugin list, held deletions, ...).
-    pub not_pushed: BTreeMap<String, u64>,
+    /// a read-only plugin list, held deletions, ...): the paths.
+    pub not_pushed: BTreeMap<String, BTreeSet<String>>,
     /// What `publish` replaced or would replace: (path, what).
     pub published: Vec<(String, String)>,
+    /// Files to try again at the next pass (a local edit raced the write,
+    /// a chunk was missing, an I/O error).
+    pub retry: u64,
 }
+
+impl SettingsReport {
+    /// Anything to tell beyond "nothing to do".
+    pub fn is_quiet(&self) -> bool {
+        self.written + self.removed + self.pushed + self.deleted + self.retry == 0
+            && self.kept.is_empty()
+            && self.hidden.is_empty()
+            && self.ignored.is_empty()
+            && self.not_pushed.is_empty()
+            && !self.skipped.keys().any(|w| LOUD_SKIPS.contains(&w.as_str()))
+    }
+}
+
+/// Reasons for not taking a file that are worth a line every pass (`off`
+/// and never-synced paths are as asked, and shown by `settings ls`).
+const LOUD_SKIPS: [&str; 4] = ["too-large", "symlink", "not-a-file", "not-a-plugin-list"];
+
+/// The last settings pass, as `status` shows it (from the index).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsStatus {
+    /// When the last pass ended.
+    pub last_pass_ms: Option<i64>,
+    /// What it did.
+    pub last: SettingsReport,
+    /// When a settings file here was last written or removed.
+    pub written_ms: Option<i64>,
+    /// When Obsidian last saved its workspace (`.obsidian/workspace.json`):
+    /// roughly when it last ran.
+    pub obsidian_saved_ms: Option<i64>,
+    /// Settings were written after Obsidian last saved its workspace: a
+    /// running Obsidian has not loaded them yet (as far as that can be told).
+    pub changed_since_obsidian: bool,
+}
+
+/// The last pass as kept in the index.
+#[derive(Serialize, Deserialize)]
+struct LastPass {
+    at_ms: i64,
+    report: SettingsReport,
+}
+
+/// [`SettingsStatus`] from the index of the vault at `vault`.
+pub(crate) fn settings_status(ix: &crate::index::Index, vault: &Path) -> rusqlite::Result<Option<SettingsStatus>> {
+    let Some(last) = ix.get_meta(SETTINGS_LAST)? else {
+        return Ok(None);
+    };
+    let last: Option<LastPass> = serde_json::from_str(&last).ok();
+    let written_ms = ix.get_meta(SETTINGS_WRITTEN)?.and_then(|v| v.parse().ok());
+    let obsidian_saved_ms = std::fs::metadata(vault.join(CONFIG_DIR).join("workspace.json"))
+        .ok()
+        .map(|m| crate::push::mtime_ms(&m));
+    Ok(Some(SettingsStatus {
+        last_pass_ms: last.as_ref().map(|l| l.at_ms),
+        last: last.map(|l| l.report).unwrap_or_default(),
+        written_ms,
+        obsidian_saved_ms,
+        changed_since_obsidian: matches!((written_ms, obsidian_saved_ms), (Some(w), Some(o)) if w > o),
+    }))
+}
+
+/// One line for a pass or a session: what changed, and what was left alone and why.
+pub fn describe(r: &SettingsReport) -> String {
+    let mut parts = Vec::new();
+    let mut n = |count: u64, what: &str| {
+        if count > 0 {
+            parts.push(format!("{count} {what}"));
+        }
+    };
+    n(r.written - r.merged.min(r.written), "taken");
+    n(r.merged, "merged with local changes");
+    n(r.removed, "removed as on the server");
+    n(r.pushed, "pushed");
+    n(r.deleted, "deletions pushed");
+    n(r.kept.len() as u64, "local versions kept aside");
+    n(r.retry, "to retry");
+    if !r.hidden.is_empty() {
+        parts.push(format!("plugin list hides {}", r.hidden.join(", ")));
+    }
+    for (by, paths) in &r.ignored {
+        parts.push(format!("{} ignored by {by}", paths.len()));
+    }
+    for (why, paths) in r.skipped.iter().filter(|(w, _)| LOUD_SKIPS.contains(&w.as_str())) {
+        parts.push(format!("{} not taken: {why}", paths.len()));
+    }
+    for (why, paths) in &r.not_pushed {
+        parts.push(format!("{} not pushed: {why}", paths.len()));
+    }
+    if parts.is_empty() {
+        "nothing to do".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// Index meta: the last pass (`LastPass` as JSON).
+const SETTINGS_LAST: &str = "settings_last_pass";
+/// Index meta: when a settings file was last written or removed here (ms).
+const SETTINGS_WRITTEN: &str = "settings_written_ms";
 
 /// Whether a pass gives to the remote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,20 +271,26 @@ impl Engine {
         self.inner.settings_report.lock().unwrap().clone()
     }
 
-    fn settings_count(&self, f: impl FnOnce(&mut SettingsReport)) {
+    /// Count into this session's report and the current pass's.
+    fn settings_count(&self, f: impl Fn(&mut SettingsReport)) {
         f(&mut self.inner.settings_report.lock().unwrap());
+        f(&mut self.inner.settings_pass.lock().unwrap());
     }
 
     /// An ignore file or the ignore regex keeps it out (counted by what, so
     /// a vault whose `.gitignore` names `.obsidian/` says so).
     fn settings_ignored(&self, path: &str, by: &str) {
         debug!("{path}: settings not synced (ignored by {by})");
-        self.settings_count(|r| *r.ignored.entry(by.to_string()).or_default() += 1);
+        self.settings_count(|r| {
+            r.ignored.entry(by.to_string()).or_default().insert(path.to_string());
+        });
     }
 
     fn settings_skip(&self, path: &str, why: &str) {
         debug!("{path}: settings not taken ({why})");
-        self.settings_count(|r| *r.skipped.entry(why.to_string()).or_default() += 1);
+        self.settings_count(|r| {
+            r.skipped.entry(why.to_string()).or_default().insert(path.to_string());
+        });
     }
 
     /// Run a settings pass when one is owed. Only a refusal (content this
@@ -275,17 +384,55 @@ impl Engine {
             return Ok(false);
         };
         let _ops = self.inner.ops.lock().await;
+        *self.inner.settings_pass.lock().unwrap() = SettingsReport::default();
         self.settings_count(|r| r.passes += 1);
+        let result = self.settings_pass_inner(&table, giving).await;
+        // Kept for `status`: the last pass, and when files here last changed.
+        let pass = self.inner.settings_pass.lock().unwrap().clone();
+        let now = vaultfs::now_ms();
+        let last = serde_json::to_string(&LastPass {
+            at_ms: now,
+            report: pass.clone(),
+        })
+        .unwrap_or_default();
+        self.with_index(|ix| {
+            ix.set_meta(SETTINGS_LAST, &last)?;
+            if pass.written + pass.removed > 0 {
+                ix.set_meta(SETTINGS_WRITTEN, &now.to_string())?;
+            }
+            Ok(())
+        })?;
+        if !pass.is_quiet() {
+            info!("settings: {}", describe(&pass));
+        }
+        result
+    }
+
+    async fn settings_pass_inner(&self, table: &SettingsTable, giving: Giving) -> Result<bool> {
         let remote = self.list_hidden().await?;
+        // What the server has, for `lsync settings ls`.
+        let now = vaultfs::now_ms();
+        let seen: Vec<crate::index::SettingsRemote> = remote
+            .iter()
+            .map(|(p, d)| crate::index::SettingsRemote {
+                path: p.clone(),
+                doc_id: d.id.clone(),
+                rev: d.rev.clone(),
+                size: d.size,
+                deleted: d.deleted,
+                seen_ms: now,
+            })
+            .collect();
+        self.with_index(|ix| ix.set_settings_remote(&seen))?;
         let root = Path::new(&self.inner.vault_canon).to_path_buf();
         let filters = self.filters();
         filters.refresh();
         let mut retry = false;
         if !matches!(giving, Giving::Publish { .. }) {
-            retry |= self.settings_take(&table, &remote, &root, &filters).await?;
+            retry |= self.settings_take(table, &remote, &root, &filters).await?;
         }
         if giving != Giving::No {
-            retry |= self.settings_give(&table, &remote, &root, &filters, giving).await?;
+            retry |= self.settings_give(table, &remote, &root, &filters, giving).await?;
         }
         Ok(retry)
     }
@@ -434,7 +581,7 @@ impl Engine {
                         debug!("settings: {path}: hiding {}", p.hidden.join(", "));
                     }
                     let hidden = p.hidden.clone();
-                    self.settings_count(|r| r.hidden = hidden);
+                    self.settings_count(|r| r.hidden = hidden.clone());
                     Some(p.bytes)
                 }
                 None => {
@@ -606,7 +753,7 @@ impl Engine {
                     p.display()
                 );
                 let shown = p.display().to_string();
-                self.settings_count(|r| r.kept.push(shown));
+                self.settings_count(|r| r.kept.push(shown.clone()));
                 Ok(())
             }
             // Never replace what could not be kept.
@@ -638,7 +785,12 @@ impl Engine {
 
     fn settings_not_pushed(&self, path: &str, why: &str) {
         debug!("settings: {path}: not pushed ({why})");
-        self.settings_count(|r| *r.not_pushed.entry(why.to_string()).or_default() += 1);
+        self.settings_count(|r| {
+            r.not_pushed
+                .entry(why.to_string())
+                .or_default()
+                .insert(path.to_string());
+        });
     }
 
     /// A two-way session: take, then push this device's `share` changes.

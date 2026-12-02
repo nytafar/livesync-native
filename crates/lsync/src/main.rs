@@ -1262,6 +1262,9 @@ fn print_sync(rep: &SyncReport, wall: Duration, rss: Option<u64>, json: bool) ->
         if u.safety_stops > 0 {
             println!("  SAFETY STOP      too many files missing; nothing deleted (see `lsync status`)");
         }
+        if let Some(st) = &p.settings {
+            settings::print_report(st);
+        }
     }
     Ok(sync_exit_code(rep))
 }
@@ -1319,6 +1322,9 @@ fn print_pull(rep: &PullReport, wall: Duration, rss: Option<u64>, json: bool) ->
         );
         println!("  size mismatches  {}", rep.size_mismatches);
         println!("  chunk-id misses  {}", rep.chunk_id_mismatches);
+        if let Some(st) = &rep.settings {
+            settings::print_report(st);
+        }
         if let Some(k) = rss {
             println!("  peak RSS         {:.1} MB", k as f64 / 1024.0);
         }
@@ -1704,6 +1710,9 @@ fn print_status(s: &livesync_engine::Status) {
     }
     if let Some(lock) = &s.remote_locked {
         println!("REMOTE LOCKED   {lock}");
+    }
+    if let Some(st) = &s.settings {
+        settings::print_status(st, fmt_ms);
     }
     println!("last error      {}", s.last_error.as_deref().unwrap_or("-"));
     println!("files           {:?}", s.counts);
