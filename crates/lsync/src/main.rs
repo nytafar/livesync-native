@@ -280,7 +280,9 @@ pub(crate) struct PushOpts {
     /// Allow one pass to delete files en masse remotely: more than 20 with no
     /// known destination (a move into .trash/ or a rename doesn't count) that
     /// are also more than half of the tracked files, or 3 or more when the
-    /// synced folders look empty
+    /// synced folders look empty. Settings sync (.obsidian/) holds more than
+    /// 10 deletions or removals at once, or more than 5 that are over half
+    /// of the shared files, until a run with this flag
     #[arg(long)]
     allow_mass_delete: bool,
     /// When the folder scope narrows, remove the clean local copies that fell out of it

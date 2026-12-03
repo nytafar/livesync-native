@@ -83,6 +83,9 @@ impl Tree {
     }
 }
 
+/// See `MockState::on_request`.
+pub type RequestHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 #[derive(Default)]
 pub struct MockState {
     pub root: Value,
@@ -140,6 +143,10 @@ pub struct MockState {
     /// next plain `GET` of that document (a change between a client's
     /// listing and its write).
     pub edit_before_get: HashMap<String, Value>,
+    /// Called with the method and path of every request before it is
+    /// handled (and without the state locked): another client acting, or
+    /// the file system changing, at a given point of a client's work.
+    pub on_request: Option<RequestHook>,
 }
 
 /// Fails the test when the last handle on a mock goes and the write guard
@@ -261,7 +268,7 @@ pub fn milestone(created: i64) -> Value {
 }
 
 /// Outcome of one write against a tree.
-enum WriteResult {
+pub enum WriteResult {
     Ok(String),
     Conflict,
 }
@@ -294,7 +301,7 @@ impl MockState {
 
     /// A normal (`new_edits:true`) write: `_rev` must be a live leaf, or
     /// absent when the document does not exist or its winner is deleted.
-    fn write(&mut self, mut doc: Value) -> WriteResult {
+    pub fn write(&mut self, mut doc: Value) -> WriteResult {
         let id = doc["_id"].as_str().unwrap().to_string();
         let given = doc.get("_rev").and_then(Value::as_str).map(str::to_string);
         let tree = self.trees.entry(id.clone()).or_default();
@@ -727,7 +734,14 @@ async fn track_conn(
 }
 
 fn record(st: &Arc<Mutex<MockState>>, m: &str, p: &str) {
-    st.lock().unwrap().requests.push((m.into(), p.into()));
+    let hook = {
+        let mut s = st.lock().unwrap();
+        s.requests.push((m.into(), p.into()));
+        s.on_request.clone()
+    };
+    if let Some(h) = hook {
+        h(m, p);
+    }
 }
 
 fn not_found(reason: &str) -> Response {

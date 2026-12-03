@@ -214,12 +214,25 @@ fn merge3(base: Option<&Json>, other: Option<&Json>, winner: Option<&Json>) -> O
     }
 }
 
+/// The remote side of a file, for taking. A document that is merely not
+/// there is neither: it is never taken, and nothing is removed for it (a
+/// rebuilt database, a device that lost it); only an explicit deletion
+/// removes a local file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remote<'a> {
+    /// The winning revision's content.
+    Live(&'a [u8]),
+    /// Deleted explicitly: a document with `deleted: true`, or a CouchDB
+    /// tombstone for its ID.
+    Deleted,
+}
+
 /// What to do with a local file under `.obsidian/`, taking from the remote.
 ///
 /// - `base`: the remote content this device last applied (`None`: it never
 ///   met the file, or it last saw it deleted);
 /// - `local`: the file as it is (`None`: there is none);
-/// - `remote`: the remote document's winning content (`None`: deleted);
+/// - `remote`: the remote document's winning content, or its deletion;
 /// - `json`: compare and merge as JSON ([`is_json_path`]).
 ///
 /// The remote is the same as the base: nothing, whatever the local file
@@ -227,19 +240,22 @@ fn merge3(base: Option<&Json>, other: Option<&Json>, winner: Option<&Json>) -> O
 /// written (not when it is the same JSON value). Both changed: a JSON object
 /// merges key by key with the remote winning a key both changed, an array of
 /// strings merges as a set, anything else is replaced by the remote. With no
-/// base the same holds with an empty base, so local-only keys stay. A remote
-/// deletion removes the local file, unless this device never had a base for
-/// it (a local-only file stays).
-pub fn take(base: Option<&[u8]>, local: Option<&[u8]>, remote: Option<&[u8]>, json: bool) -> Take {
-    let Some(remote) = remote else {
-        return match (base, local) {
-            (Some(b), Some(l)) => Take {
-                action: Action::Remove,
-                local_lost: !same(l, b, json),
-                composed: false,
-            },
-            _ => Take::keep(),
-        };
+/// base the same holds with an empty base, so local-only keys stay. An
+/// explicit remote deletion removes the local file, unless this device never
+/// had a base for it (a local-only file stays).
+pub fn take(base: Option<&[u8]>, local: Option<&[u8]>, remote: Remote<'_>, json: bool) -> Take {
+    let remote = match remote {
+        Remote::Live(r) => r,
+        Remote::Deleted => {
+            return match (base, local) {
+                (Some(b), Some(l)) => Take {
+                    action: Action::Remove,
+                    local_lost: !same(l, b, json),
+                    composed: false,
+                },
+                _ => Take::keep(),
+            }
+        }
     };
     if base.is_some_and(|b| same(b, remote, json)) {
         return Take::keep();
@@ -364,13 +380,12 @@ mod tests {
         }
     }
 
+    fn rem(r: Option<&str>) -> Remote<'_> {
+        r.map_or(Remote::Deleted, |r| Remote::Live(r.as_bytes()))
+    }
+
     fn tk(base: Option<&str>, local: Option<&str>, remote: Option<&str>) -> Take {
-        take(
-            base.map(str::as_bytes),
-            local.map(str::as_bytes),
-            remote.map(str::as_bytes),
-            true,
-        )
+        take(base.map(str::as_bytes), local.map(str::as_bytes), rem(remote), true)
     }
 
     #[test]
@@ -500,7 +515,7 @@ mod tests {
         assert_eq!(s(&t), r#"{"l":[{"id":3}],"k":1}"#);
         // Not JSON: bytes, the remote's.
         let css = |b: Option<&str>, l: Option<&str>, r: Option<&str>| {
-            take(b.map(str::as_bytes), l.map(str::as_bytes), r.map(str::as_bytes), false)
+            take(b.map(str::as_bytes), l.map(str::as_bytes), rem(r), false)
         };
         let t = css(Some("a"), Some("b"), Some("c"));
         assert_eq!(s(&t), "c");

@@ -129,15 +129,23 @@ pub fn item_states(
         Some(ix) => ix.settings_bases()?.into_iter().map(|b| (b.path.clone(), b)).collect(),
         None => BTreeMap::new(),
     };
-    // What the server listed at the last pass (live documents only).
-    let server: BTreeMap<String, livesync_engine::index::SettingsRemote> = match index {
-        Some(ix) => ix
-            .settings_remote()?
-            .into_iter()
-            .filter(|r| !r.deleted)
-            .map(|r| (r.path.clone(), r))
-            .collect(),
-        None => BTreeMap::new(),
+    // What the server listed at the last pass: live documents, and those
+    // deleted with `deleted: true`.
+    let listing = match index {
+        Some(ix) => ix.settings_remote()?,
+        None => vec![],
+    };
+    let deleted_there: std::collections::BTreeSet<String> =
+        listing.iter().filter(|r| r.deleted).map(|r| r.path.clone()).collect();
+    let server: BTreeMap<String, livesync_engine::index::SettingsRemote> = listing
+        .into_iter()
+        .filter(|r| !r.deleted)
+        .map(|r| (r.path.clone(), r))
+        .collect();
+    // Whether a pass listed the server yet (else nothing is "not on the server").
+    let listed = match index {
+        Some(ix) => ix.get_meta("settings_last_pass")?.is_some(),
+        None => false,
     };
     // Per item: the states of its files.
     let mut items: BTreeMap<Item, Vec<String>> = BTreeMap::new();
@@ -185,6 +193,17 @@ pub fn item_states(
             match (here, base) {
                 (Some(Found::Symlink), _) => "symlink".into(),
                 _ if below_symlink(vault, path) => "symlink".into(),
+                // Taken once, not on the server now: kept here, never removed.
+                (Some(Found::File(_)), Some(b)) if deleted_there.contains(path.as_str()) && b.content.is_some() => {
+                    "deleted on the server, not removed here yet".into()
+                }
+                (Some(Found::File(_)), Some(b)) if listed && on_server.is_none() && b.content.is_some() => {
+                    if share {
+                        "to push: not on the server".into()
+                    } else {
+                        "not on the server (kept here)".into()
+                    }
+                }
                 (Some(Found::File(l)), Some(b)) => match &b.content {
                     Some(c) if same(l, c, is_json_path(path)) => "in sync".into(),
                     Some(_) if share => "to push".into(),
@@ -243,6 +262,9 @@ pub fn item_states(
         } else {
             [
                 "on the server, not taken yet",
+                "not on the server (kept here)",
+                "deleted on the server, not removed here yet",
+                "to push: not on the server",
                 "to push",
                 "to delete on the server",
                 "local override",
@@ -530,6 +552,12 @@ fn print_details(r: &livesync_engine::settings::SettingsReport, pad: &str) {
             "not-a-file" => "not a regular file here",
             "not-a-plugin-list" => "not a list of plugin IDs",
             "unsafe-path" => "an unsafe path, or an ID that is not its path's; never taken",
+            "not-on-server" => "not on the server (kept here, nothing removed)",
+            "cannot-be-read" => "the server's document cannot be read here (kept as it is)",
+            "removal-held-fetch" => "deleted on the server; removal held until the full fetch completes",
+            "removal-held-many" => {
+                "deleted on the server, too many at once; removal held (allow mass deletes if this is intended: lsync sync --allow-mass-delete)"
+            }
             other => other,
         };
         println!("{pad}not taken ({why}): {} file(s) ({})", paths.len(), some(paths));
@@ -630,6 +658,15 @@ mod tests {
         // The remote list names a plugin that is off here: read-only.
         w(".obsidian/community-plugins.json", r#"["dataview","calendar"]"#);
         base(".obsidian/community-plugins.json", r#"["dataview","git"]"#);
+        // Taken once, not on the server now (a rebuilt database), and one
+        // deleted there that is still here.
+        w(".obsidian/snippets/lost.css", "l");
+        base(".obsidian/snippets/lost.css", "l");
+        w(".obsidian/graph.json", "{}");
+        base(".obsidian/graph.json", "{}");
+        w(".obsidian/types.json", "{}");
+        base(".obsidian/types.json", "{}");
+        ix.set_meta("settings_last_pass", "{}").unwrap();
         // Kept out by the vault's .gitignore.
         w(".gitignore", "themes/\n.obsidian/themes/\n");
         w(".obsidian/themes/Minimal/theme.css", "t");
@@ -664,9 +701,16 @@ mod tests {
         };
         ix.set_settings_remote(&[
             seen(".obsidian/app.json", "1-a", 7),
+            seen(".obsidian/hotkeys.json", "1-a", 7),
+            seen(".obsidian/appearance.json", "1-a", 7),
+            seen(".obsidian/community-plugins.json", "1-a", 7),
             seen(".obsidian/snippets/new.css", "1-b", 5),
             seen(".obsidian/snippets/huge.css", "1-c", 50 << 20),
             seen(".obsidian/plugins/git/main.js", "1-d", 5),
+            livesync_engine::index::SettingsRemote {
+                deleted: true,
+                ..seen(".obsidian/types.json", "2-e", 0)
+            },
         ])
         .unwrap();
         let s = item_states(&v, Some(&ix), &t, Some(&f), Some(10 << 20)).unwrap();
@@ -687,6 +731,9 @@ mod tests {
             "{l}"
         );
         assert_eq!(get("snippet/new.css"), "on the server, not taken yet");
+        assert_eq!(get("snippet/lost.css"), "to push: not on the server");
+        assert_eq!(get("config/graph.json"), "not on the server (kept here)");
+        assert_eq!(get("config/types.json"), "deleted on the server, not removed here yet");
         assert!(get("snippet/huge.css").starts_with("over the size limit (52428800 bytes; max_size_mb is 10 MB)"));
         assert!(get("plugin/git").starts_with("off"));
         let th = get("theme/Minimal");

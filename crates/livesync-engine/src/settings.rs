@@ -23,7 +23,7 @@ use crate::index::SettingsBase;
 
 type Result<T> = std::result::Result<T, EngineError>;
 use crate::vaultfs::{self, Expect, RemoveOutcome, WriteError};
-use livesync_merge::settings::{give, is_json_path, same, take, Action, Give, RemoteDoc};
+use livesync_merge::settings::{give, is_json_path, same, take, Action, Give, Remote, RemoteDoc};
 use livesync_model::doc::{classify_doc, Classified};
 use livesync_model::hidden::{
     hidden_deletion, hidden_entry, hidden_update, in_config_dir, settings_path_of, vault_path_of, CONFIG_DIR,
@@ -99,7 +99,17 @@ impl SettingsReport {
 
 /// Reasons for not taking a file that are worth a line every pass (`off`
 /// and never-synced paths are as asked, and shown by `settings ls`).
-const LOUD_SKIPS: [&str; 5] = ["too-large", "symlink", "not-a-file", "not-a-plugin-list", "unsafe-path"];
+const LOUD_SKIPS: [&str; 9] = [
+    "too-large",
+    "symlink",
+    "not-a-file",
+    "not-a-plugin-list",
+    "unsafe-path",
+    "not-on-server",
+    "cannot-be-read",
+    "removal-held-fetch",
+    "removal-held-many",
+];
 
 /// The last settings pass, as `status` shows it (from the index).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,9 +212,50 @@ type Fetched = std::result::Result<Option<Vec<u8>>, String>;
 
 struct Work {
     path: String,
-    /// The remote's winning document (`None`: not listed any more).
+    /// The remote's winning document (`None`: a CouchDB tombstone for the
+    /// base's ID; a document that is merely not there is never worked on).
     doc: Option<FileDoc>,
     base: Option<SettingsBase>,
+}
+
+/// What the server holds for settings, as one pass reads it.
+#[derive(Default)]
+struct Listing {
+    /// Documents under `.obsidian/` (live, or with `deleted: true`), by
+    /// vault path, each checked (`settings_path_of`).
+    docs: BTreeMap<String, FileDoc>,
+    /// `i:` documents nothing may be done for, by ID, with why: held (they
+    /// cannot be decrypted), metadata encrypted, an unsafe path or an ID
+    /// that is not its path's, not a file document.
+    unreadable: HashMap<String, String>,
+    /// Paths with a base but no listed document: what the server says
+    /// for the base's ID.
+    unlisted: HashMap<String, Unlisted>,
+}
+
+/// A path with a base whose document the listing does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unlisted {
+    /// A CouchDB tombstone: deleted explicitly.
+    Tombstone,
+    /// Not on the server (never was, purged, or a rebuilt database without
+    /// it): neither taken nor removed; in `share`, pushed again.
+    Absent,
+    /// Nothing may be done for it this pass, with why.
+    Unreadable(String),
+}
+
+/// Removals held when more than this many would go at once (on either
+/// side), whatever the share of the files they are.
+const MASS_CHANGE_ANY: usize = 10;
+/// ... or more than this many that are also over half of the shared files
+/// (the bases with content at the start of the pass).
+const MASS_CHANGE_HALF: usize = 5;
+
+/// Whether `n` removals (or deletions) in one pass are too many at once,
+/// against `shared` bases with content at the start of the pass.
+fn mass_change(n: usize, shared: usize) -> bool {
+    n > MASS_CHANGE_ANY || (n > MASS_CHANGE_HALF && n * 2 > shared)
 }
 
 /// The local state of a settings path: a regular file's bytes, nothing, or
@@ -267,6 +318,13 @@ impl Engine {
         self.inner.settings_owed.store(true, Ordering::SeqCst);
     }
 
+    /// The full fetch completed: a pass is owed if one held removals for it.
+    pub(crate) fn owe_settings_after_fetch(&self) {
+        if self.inner.settings_wait_fetch.swap(false, Ordering::SeqCst) {
+            self.owe_settings();
+        }
+    }
+
     /// What the settings passes did so far.
     pub fn settings_report(&self) -> SettingsReport {
         self.inner.settings_report.lock().unwrap().clone()
@@ -320,11 +378,13 @@ impl Engine {
         }
     }
 
-    /// Every `i:` document under `.obsidian/`, by vault path.
-    async fn list_hidden(&self) -> Result<BTreeMap<String, FileDoc>> {
+    /// Every `i:` document under `.obsidian/`, by vault path, and the `i:`
+    /// documents that cannot be read.
+    async fn list_hidden(&self) -> Result<Listing> {
         const PAGE: usize = 200;
         let end = format!("{HIDDEN_PREFIX}\u{fff0}");
-        let mut out: BTreeMap<String, FileDoc> = BTreeMap::new();
+        let mut listing = Listing::default();
+        let out = &mut listing.docs;
         let mut start = HIDDEN_PREFIX.to_string();
         let mut first = true;
         let ci = self.ids_case_insensitive();
@@ -345,6 +405,9 @@ impl Engine {
                 if let Some(u) = &row.undecryptable {
                     held_or_stop(u)?;
                     warn!("settings: {key}: {}; left alone", u.error);
+                    listing
+                        .unreadable
+                        .insert(key.clone(), format!("it cannot be decrypted ({})", u.error));
                     continue;
                 }
                 let Some(doc) = row.doc.filter(|d| !d.is_null()) else {
@@ -360,6 +423,7 @@ impl Engine {
                             Err(why) => {
                                 warn!("settings: {} ({}): {why}; never taken", f.id, f.path);
                                 self.settings_skip(&f.path, "unsafe-path");
+                                listing.unreadable.insert(f.id.clone(), why);
                                 continue;
                             }
                         };
@@ -374,8 +438,12 @@ impl Engine {
                     }
                     Classified::Encrypted { id } => {
                         warn!("settings: {id}: its metadata is encrypted; left alone");
+                        listing.unreadable.insert(id, "its metadata is encrypted".into());
                     }
-                    _ => {}
+                    Classified::Tombstone { .. } => {}
+                    _ => {
+                        listing.unreadable.insert(key.clone(), "not a file document".into());
+                    }
                 }
             }
             first = false;
@@ -384,7 +452,59 @@ impl Engine {
                 _ => break,
             }
         }
-        Ok(out)
+        Ok(listing)
+    }
+
+    /// What the server says for each base whose document is not listed,
+    /// where it matters (the base had content, or a file is here): a
+    /// tombstone, not there, or unreadable. `Ok(true)`: try again later.
+    async fn settings_unlisted(
+        &self,
+        table: &SettingsTable,
+        listing: &mut Listing,
+        bases: &HashMap<String, SettingsBase>,
+        root: &Path,
+    ) -> Result<bool> {
+        let mut retry = false;
+        for (path, b) in bases {
+            if listing.docs.contains_key(path) {
+                continue;
+            }
+            let Some(item) = item_of(path) else { continue };
+            if never_synced(path).is_some() || table.mode_of(&item) == Mode::Off {
+                continue;
+            }
+            if b.content.is_none() && std::fs::symlink_metadata(root.join(path)).is_err() {
+                continue;
+            }
+            let state = if let Some(why) = listing.unreadable.get(&b.doc_id) {
+                Unlisted::Unreadable(why.clone())
+            } else {
+                match self.inner.couch.fetch_doc(&b.doc_id, false).await {
+                    Ok(livesync_remote::DocFetch::Deleted) => Unlisted::Tombstone,
+                    Ok(livesync_remote::DocFetch::Missing(_)) => Unlisted::Absent,
+                    Ok(livesync_remote::DocFetch::Found(_)) => {
+                        retry = true;
+                        Unlisted::Unreadable("written while the server was listed; taken at the next pass".into())
+                    }
+                    Err(e) => {
+                        retry = true;
+                        Unlisted::Unreadable(format!("it cannot be read now ({e})"))
+                    }
+                }
+            };
+            listing.unlisted.insert(path.clone(), state);
+        }
+        Ok(retry)
+    }
+
+    /// Removals wait while a full fetch of the server is owed or a rebuild
+    /// is settling: what is missing then may only not be there yet.
+    fn removals_wait_for_fetch(&self) -> Result<bool> {
+        use crate::engine::meta_keys as meta;
+        self.with_index(
+            |ix| Ok(ix.get_meta(meta::NEEDS_FETCH)?.is_some() || ix.get_meta(meta::REBUILD_WAIT)?.is_some()),
+        )
     }
 
     /// One pass: take, then give when `giving` says so. `Ok(true)`: some
@@ -419,10 +539,11 @@ impl Engine {
     }
 
     async fn settings_pass_inner(&self, table: &SettingsTable, giving: Giving) -> Result<bool> {
-        let remote = self.list_hidden().await?;
+        let mut remote = self.list_hidden().await?;
         // What the server has, for `lsync settings ls`.
         let now = vaultfs::now_ms();
         let seen: Vec<crate::index::SettingsRemote> = remote
+            .docs
             .iter()
             .map(|(p, d)| crate::index::SettingsRemote {
                 path: p.clone(),
@@ -437,12 +558,22 @@ impl Engine {
         let root = Path::new(&self.inner.vault_canon).to_path_buf();
         let filters = self.filters();
         filters.refresh();
-        let mut retry = false;
+        // The bases at the start of the pass: what a mass change is measured
+        // against (nothing created in this pass counts).
+        let bases: HashMap<String, SettingsBase> = self
+            .with_index(|ix| ix.settings_bases())?
+            .into_iter()
+            .map(|b| (b.path.clone(), b))
+            .collect();
+        let shared = bases.values().filter(|b| b.content.is_some()).count();
+        let mut retry = self.settings_unlisted(table, &mut remote, &bases, &root).await?;
         if !matches!(giving, Giving::Publish { .. }) {
-            retry |= self.settings_take(table, &remote, &root, &filters).await?;
+            retry |= self.settings_take(table, &remote, &root, &filters, shared).await?;
         }
         if giving != Giving::No {
-            retry |= self.settings_give(table, &remote, &root, &filters, giving).await?;
+            retry |= self
+                .settings_give(table, &remote, &root, &filters, giving, shared)
+                .await?;
         }
         Ok(retry)
     }
@@ -451,9 +582,10 @@ impl Engine {
     async fn settings_take(
         &self,
         table: &SettingsTable,
-        remote: &BTreeMap<String, FileDoc>,
+        remote: &Listing,
         root: &Path,
         filters: &crate::filters::Filters,
+        shared: usize,
     ) -> Result<bool> {
         let bases: HashMap<String, SettingsBase> = self
             .with_index(|ix| ix.settings_bases())?
@@ -464,7 +596,7 @@ impl Engine {
         let table = table.clone();
         let root = root.to_path_buf();
 
-        let paths: BTreeSet<&String> = remote.keys().chain(bases.keys()).collect();
+        let paths: BTreeSet<&String> = remote.docs.keys().chain(bases.keys()).collect();
         let mut work: Vec<Work> = Vec::new();
         for path in paths {
             let Some(item) = item_of(path) else { continue };
@@ -480,8 +612,28 @@ impl Engine {
                 self.settings_ignored(path, &by);
                 continue;
             }
-            let doc = remote.get(path).cloned();
+            let doc = remote.docs.get(path).cloned();
             let base = bases.get(path).cloned();
+            if doc.is_none() {
+                // Removed only for an explicit deletion: a document that is
+                // not there, or cannot be read, leaves the file and the base.
+                match remote.unlisted.get(path) {
+                    Some(Unlisted::Tombstone) => {}
+                    Some(Unlisted::Absent) => {
+                        if base.as_ref().is_some_and(|b| b.content.is_some()) {
+                            debug!("settings: {path}: not on the server; left as it is");
+                            self.settings_skip(path, "not-on-server");
+                        }
+                        continue;
+                    }
+                    Some(Unlisted::Unreadable(why)) => {
+                        warn!("settings: {path}: the server's document {why}; left as it is");
+                        self.settings_skip(path, "cannot-be-read");
+                        continue;
+                    }
+                    None => continue,
+                }
+            }
             // The remote is the base: nothing, whatever the local file holds.
             // The plugin list is looked at anyway: what it hides follows the table.
             let unchanged = match (&doc, &base) {
@@ -511,6 +663,40 @@ impl Engine {
                 doc,
                 base,
             });
+        }
+        // Removals: explicit deletions of files this device has, with content
+        // it took. None while a full fetch is owed, none when many go at once.
+        let removing = |w: &Work| {
+            w.doc.as_ref().is_none_or(|d| d.deleted)
+                && w.base.as_ref().is_some_and(|b| b.content.is_some())
+                && std::fs::symlink_metadata(root.join(&w.path)).is_ok_and(|m| m.is_file())
+        };
+        let n = work.iter().filter(|w| removing(w)).count();
+        if n > 0 {
+            let held = if self.removals_wait_for_fetch()? {
+                Some((
+                    "removal-held-fetch",
+                    format!("{n} settings file(s) deleted on the server; not removed here until the full fetch of the server completes"),
+                ))
+            } else if mass_change(n, shared) && !self.inner.cfg.allow_mass_delete {
+                Some((
+                    "removal-held-many",
+                    format!("{n} of {shared} settings files deleted on the server at once; not removing them here (allow mass deletes if this is intended: lsync sync --allow-mass-delete)"),
+                ))
+            } else {
+                None
+            };
+            if let Some((key, msg)) = held {
+                warn!("settings: {msg}");
+                if key == "removal-held-fetch" {
+                    self.inner.settings_wait_fetch.store(true, Ordering::SeqCst);
+                }
+                let (held, rest): (Vec<Work>, Vec<Work>) = work.into_iter().partition(|w| removing(w));
+                for w in &held {
+                    self.settings_skip(&w.path, key);
+                }
+                work = rest;
+            }
         }
         if work.is_empty() {
             return Ok(false);
@@ -557,7 +743,9 @@ impl Engine {
                 match content {
                     Ok(remote) => retry |= this.settings_apply(&table, &root, w, remote)?,
                     Err(why) => {
+                        // Neither taken nor removed: the file and its base stay.
                         warn!("settings: {}: not taken ({why}); tried again later", w.path);
+                        this.settings_skip(&w.path, "cannot-be-read");
                         this.settings_count(|r| r.retry += 1);
                         retry = true;
                     }
@@ -604,7 +792,12 @@ impl Engine {
         };
         let base_eff = base.as_ref().and_then(|b| b.content.as_deref());
         let json = is_json_path(&path);
-        let mut t = take(base_eff, local.as_deref(), remote_eff.as_deref(), json);
+        let remote_side = match remote_eff.as_deref() {
+            Some(r) => Remote::Live(r),
+            // Only explicit deletions reach this far: `deleted: true`, or a tombstone.
+            None => Remote::Deleted,
+        };
+        let mut t = take(base_eff, local.as_deref(), remote_side, json);
         // The projection applies to the result too: what it hides from the
         // remote list does not stay enabled through the local list.
         if !projected_away.is_empty() {
@@ -630,13 +823,16 @@ impl Engine {
             }
         }
         let record = |applied: Option<&[u8]>| -> Result<()> {
-            let Some(d) = &doc else {
-                return self.with_index(|ix| ix.delete_settings_base(&path));
+            // A tombstone: the base becomes the deletion, at the revision it had.
+            let (doc_id, rev) = match (&doc, &base) {
+                (Some(d), _) => (d.id.clone(), d.rev.clone()),
+                (None, Some(b)) => (b.doc_id.clone(), b.rev.clone()),
+                (None, None) => return Ok(()),
             };
             let b = SettingsBase {
                 path: path.clone(),
-                doc_id: d.id.clone(),
-                rev: d.rev.clone(),
+                doc_id,
+                rev,
                 remote: remote_raw.clone(),
                 content: applied.map(<[u8]>::to_vec),
                 seen_ms: vaultfs::now_ms(),
@@ -662,7 +858,7 @@ impl Engine {
                 }
                 if t.local_lost {
                     if let Some(l) = &local {
-                        self.keep_copy(&path, l)?;
+                        self.keep_copy(&path, l, "the local version held changes the remote's replaces")?;
                     }
                 }
                 let expect = match &local_hash {
@@ -718,10 +914,10 @@ impl Engine {
                     self.settings_skip(&path, "symlink");
                     return Ok(false);
                 }
-                if t.local_lost {
-                    self.keep_copy(&path, l)?;
-                }
-                match vaultfs::remove_if_matches(root, &target, &vaultfs::hash_bytes(l)) {
+                // Every removal keeps a copy aside.
+                self.keep_copy(&path, l, "removed, as deleted on the server")?;
+                // Empty folders go, `.obsidian/` itself never.
+                match vaultfs::remove_if_matches(&root.join(CONFIG_DIR), &target, &vaultfs::hash_bytes(l)) {
                     Ok(RemoveOutcome::Removed | RemoveOutcome::AlreadyGone | RemoveOutcome::Trashed { .. }) => {
                         info!("settings: {path}: removed, as on the remote");
                         self.settings_count(|r| r.removed += 1);
@@ -749,7 +945,7 @@ impl Engine {
 
     /// Keep a copy of a local version about to be replaced or removed, in
     /// the state folder (`settings-kept/<time>/<path>`), and say so.
-    fn keep_copy(&self, rel: &str, content: &[u8]) -> Result<()> {
+    fn keep_copy(&self, rel: &str, content: &[u8], why: &str) -> Result<()> {
         // Only a settings path: anything else could land outside the state folder.
         if !in_config_dir(rel) {
             return Err(EngineError::Other(format!(
@@ -765,7 +961,7 @@ impl Engine {
         match res {
             Ok(()) => {
                 warn!(
-                    "settings: {rel}: the local version held changes the remote's replaces; a copy is kept in {}",
+                    "settings: {rel}: {why}; a copy of the local version is kept in {}",
                     p.display()
                 );
                 let shown = p.display().to_string();
@@ -872,11 +1068,13 @@ impl Engine {
     async fn settings_give(
         &self,
         table: &SettingsTable,
-        remote: &BTreeMap<String, FileDoc>,
+        remote: &Listing,
         root: &Path,
         filters: &crate::filters::Filters,
         giving: Giving,
+        shared: usize,
     ) -> Result<bool> {
+        let ci = self.ids_case_insensitive();
         let publish = matches!(giving, Giving::Publish { .. });
         let dry_run = giving == Giving::Publish { dry_run: true };
         if !dry_run {
@@ -905,7 +1103,7 @@ impl Engine {
             if never_synced(path).is_some() || table.mode_of(&item) != Mode::Share {
                 continue;
             }
-            let known = remote.contains_key(path) || bases.contains_key(path);
+            let known = remote.docs.contains_key(path) || bases.contains_key(path);
             if let Some(by) = filters.settings_exclusion(path) {
                 if !known {
                     self.settings_ignored(path, &by);
@@ -935,9 +1133,26 @@ impl Engine {
                     continue;
                 }
             }
-            let doc = remote.get(path);
+            let doc = remote.docs.get(path);
             let base = bases.get(path);
             let json = is_json_path(path);
+            // What the server says for a path it does not list.
+            let unlisted = match doc {
+                Some(_) => None,
+                None => match remote.unlisted.get(path) {
+                    Some(u) => Some(u.clone()),
+                    None => remote
+                        .unreadable
+                        .get(&livesync_model::hidden::hidden_doc_id(path, ci))
+                        .map(|why| Unlisted::Unreadable(why.clone())),
+                },
+            };
+            if let Some(Unlisted::Unreadable(why)) = &unlisted {
+                // Neither absent nor deleted: nothing is pushed for it.
+                self.settings_not_pushed(path, &format!("the server's document {why}"));
+                continue;
+            }
+            let over_tombstone = unlisted == Some(Unlisted::Tombstone);
             let action = if publish {
                 if local.is_none() {
                     continue; // publish never deletes
@@ -945,13 +1160,16 @@ impl Engine {
                 Give::Push
             } else {
                 let state = match (doc, base) {
-                    (None, None) => RemoteDoc::None,
-                    // The remote document went away after the base: taken first.
-                    (None, Some(_)) => {
-                        retry = true;
-                        self.settings_not_pushed(path, "the remote changed; taken first");
-                        continue;
-                    }
+                    // A tombstone: as a deletion, which this device took (the
+                    // base is the deletion) or never had.
+                    (None, b) if over_tombstone => RemoteDoc::Deleted {
+                        seen_ms: b.filter(|b| b.content.is_none()).map_or(i64::MAX, |b| b.seen_ms),
+                    },
+                    // Not on the server (a rebuilt database without it, a
+                    // device that lost it): a file here is pushed again. Only
+                    // when pushes are not held, so never while a full fetch
+                    // is owed (checked above).
+                    (None, _) => RemoteDoc::None,
                     (Some(d), Some(b)) if b.rev == d.rev && b.doc_id == d.id => {
                         if d.deleted {
                             RemoteDoc::Deleted { seen_ms: b.seen_ms }
@@ -986,6 +1204,8 @@ impl Engine {
                 path: path.clone(),
                 doc: doc.cloned(),
                 action,
+                // `publish` replaces the server's, deletions included.
+                over_tombstone: over_tombstone || publish,
                 local,
                 remote_raw: base
                     .filter(|b| doc.is_some_and(|d| b.rev == d.rev))
@@ -1065,14 +1285,17 @@ impl Engine {
             }
         });
 
-        // Deletions: none when `.obsidian/` itself is gone, none when many go at once.
+        // Deletions: none when `.obsidian/` itself is gone, none when many go
+        // at once (counted against the shared files at the start of the
+        // pass), unless mass deletes are allowed for this run.
         let deletions = plans.iter().filter(|p| p.action == Give::Delete).count();
         if deletions > 0 {
-            let shared = bases.values().filter(|b| b.content.is_some()).count();
             let why = if !root.join(CONFIG_DIR).is_dir() {
                 Some(format!("deletion held: {CONFIG_DIR}/ is missing here"))
-            } else if deletions > 5 && deletions * 2 > shared {
-                Some(format!("deletion held: {deletions} at once"))
+            } else if mass_change(deletions, shared) && !self.inner.cfg.allow_mass_delete {
+                Some(format!(
+                    "deletion held: {deletions} of {shared} shared files missing here at once (allow mass deletes if this is intended: lsync sync --allow-mass-delete)"
+                ))
             } else {
                 None
             };
@@ -1102,6 +1325,12 @@ impl Engine {
         let expect = p.doc.as_ref().map(|d| d.rev.clone());
         let current = match self.inner.couch.fetch_doc(&id, true).await? {
             livesync_remote::DocFetch::Found(v) => Some(v),
+            // A tombstone: never revived by a file this device did not take
+            // that deletion for (but by `publish`).
+            livesync_remote::DocFetch::Deleted if !p.over_tombstone => {
+                self.settings_not_pushed(&p.path, "deleted on the server");
+                return Ok(false);
+            }
             _ => None,
         };
         let current_rev = current.as_ref().and_then(|v| v["_rev"].as_str()).map(str::to_string);
@@ -1209,6 +1438,9 @@ struct Plan {
     /// The remote document as listed (`None`: none).
     doc: Option<FileDoc>,
     action: Give,
+    /// The server has a tombstone for the ID and the push may revive it
+    /// (this device took that deletion, and the file changed since).
+    over_tombstone: bool,
     /// The local bytes and mtime (`None`: gone here).
     local: Option<(Vec<u8>, i64)>,
     /// The remote content at the listed revision, when known.
@@ -1268,11 +1500,11 @@ mod tests {
             ".obsidian/a/../../../x.txt",
             "/x.txt",
         ] {
-            assert!(e.keep_copy(rel, b"x").is_err(), "{rel}");
+            assert!(e.keep_copy(rel, b"x", "test").is_err(), "{rel}");
         }
         assert!(!d.path().join("state").join(KEPT_DIR).exists());
         assert!(!d.path().join("x.txt").exists() && !d.path().join("state/x.txt").exists());
-        e.keep_copy(".obsidian/app.json", b"a").unwrap();
+        e.keep_copy(".obsidian/app.json", b"a", "test").unwrap();
         assert_eq!(e.settings_report().kept.len(), 1);
     }
 }

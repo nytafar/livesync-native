@@ -860,12 +860,19 @@ impl Index {
     /// `out_of_scope` rows stay too (without a revision): the file was moved
     /// away on purpose, and the refetch must not write the remote copy back
     /// beside it.
+    ///
+    /// Settings sync's bases stay: they hold the content this device last
+    /// took, so a refetched file with the same content is no change and a
+    /// local override still merges (their revisions no longer match, so
+    /// each is compared again). What the last pass listed goes: it described
+    /// the database before the rebuild.
     pub fn reset_for_rebuild(&self) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("UPDATE files SET base_rev = NULL, base_children = '[]'", [])?;
         tx.execute("DELETE FROM files WHERE state = 'skipped'", [])?;
         tx.execute("DELETE FROM pending", [])?;
         tx.execute("DELETE FROM meta WHERE key = 'since'", [])?;
+        tx.execute("DELETE FROM settings_remote", [])?;
         tx.commit()
     }
 
@@ -960,7 +967,29 @@ mod tests {
         ix.upsert(&o).unwrap();
         ix.set_meta("since", "\"5-x\"").unwrap();
         ix.add_pending("b.md", Some("1-b"), "missing chunks", 0).unwrap();
+        let base = SettingsBase {
+            path: ".obsidian/app.json".into(),
+            doc_id: "i:.obsidian/app.json".into(),
+            rev: "1-a".into(),
+            remote: Some(b"{}".to_vec()),
+            content: Some(b"{}".to_vec()),
+            seen_ms: 1,
+        };
+        ix.set_settings_base(&base).unwrap();
+        ix.set_settings_remote(&[SettingsRemote {
+            path: base.path.clone(),
+            doc_id: base.doc_id.clone(),
+            rev: "1-a".into(),
+            size: 2,
+            deleted: false,
+            seen_ms: 1,
+        }])
+        .unwrap();
         ix.reset_for_rebuild().unwrap();
+        // Settings: the bases stay (what this device last took), the listing
+        // of the old database goes.
+        assert_eq!(ix.settings_bases().unwrap(), vec![base]);
+        assert!(ix.settings_remote().unwrap().is_empty());
         let r = ix.by_doc("a.md").unwrap().unwrap();
         assert_eq!(r.base_rev, None);
         assert_eq!(r.disk_hash.as_deref(), Some("00"));

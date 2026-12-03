@@ -423,19 +423,20 @@ async fn first_contact_keeps_local_only_keys_and_files() {
 }
 
 #[tokio::test]
-async fn remote_deletions_remove_the_local_file() {
+async fn explicit_deletions_remove_the_local_file_and_keep_a_copy() {
     let env = Env::new().await;
     env.put_hidden_json(".obsidian/plugins/old/data.json", &json!({"a": 1}));
     env.put_hidden(".obsidian/plugins/old/main.js", b"old();\n");
     env.put_hidden_json(".obsidian/core-plugins.json", &json!({"sync": false}));
+    env.put_hidden_json(".obsidian/app.json", &json!({"keep": true}));
     let t = || Some(table(None, &[], &[]));
     env.engine(t()).pull_once().await.unwrap();
     assert!(env.read(".obsidian/plugins/old/main.js").is_some());
-    // An override here, then removed there.
+    // An override here, then removed there (`deleted: true`).
     env.write(".obsidian/plugins/old/data.json", &pretty(&json!({"a": 2})));
     env.delete_hidden(".obsidian/plugins/old/main.js");
     env.delete_hidden(".obsidian/plugins/old/data.json");
-    // Gone without a trace (a hard deletion): the same.
+    // A CouchDB tombstone for the ID: deleted explicitly too.
     env.mock
         .put(json!({"_id": hidden_doc_id(".obsidian/core-plugins.json", true), "_deleted": true}));
     let e = env.engine(t());
@@ -443,9 +444,136 @@ async fn remote_deletions_remove_the_local_file() {
     assert!(!env.vault().join(".obsidian/plugins/old").exists());
     assert!(env.read(".obsidian/core-plugins.json").is_none());
     assert_eq!(e.settings_report().removed, 3);
-    let kept = env.kept();
-    assert_eq!(kept.len(), 1, "{kept:?}");
-    assert_eq!(kept[0].0, ".obsidian/plugins/old/data.json");
+    // `.obsidian/` itself stays, emptied folders below it go.
+    assert!(env.vault().join(".obsidian").is_dir());
+    // Every removal keeps a copy aside, changed here or not.
+    let kept: Vec<String> = env.kept().into_iter().map(|(p, _)| p).collect();
+    assert_eq!(
+        kept,
+        [
+            ".obsidian/core-plugins.json",
+            ".obsidian/plugins/old/data.json",
+            ".obsidian/plugins/old/main.js"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_document_that_is_not_on_the_server_is_not_a_deletion() {
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/app.json", &json!({"a": 1}));
+    env.put_hidden(".obsidian/plugins/p/main.js", b"p();\n");
+    let t = || Some(table(None, &[], &[]));
+    env.engine(t()).pull_once().await.unwrap();
+    // Gone without a trace (another device rebuilt the database without them).
+    env.mock.remove_doc(&id(".obsidian/app.json"));
+    env.mock.remove_doc(&id(".obsidian/plugins/p/main.js"));
+    let e = env.engine(t());
+    e.pull_once().await.unwrap();
+    assert_eq!(env.json(".obsidian/app.json"), json!({"a": 1}));
+    assert_eq!(env.read(".obsidian/plugins/p/main.js").unwrap(), "p();\n");
+    let r = e.settings_report();
+    assert_eq!(r.removed, 0, "{r:?}");
+    assert_eq!(r.skipped.get("not-on-server").map(|p| p.len()), Some(2), "{r:?}");
+    assert!(env.kept().is_empty());
+}
+
+#[tokio::test]
+async fn a_share_device_pushes_back_what_a_rebuilt_database_lacks() {
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/app.json", &json!({"a": 1}));
+    env.put_hidden(".obsidian/plugins/p/main.js", b"p();\n");
+    env.put_hidden(".obsidian/snippets/s.css", b"s\n");
+    env.engine(share()).sync_once().await.unwrap();
+    env.mock.remove_doc(&id(".obsidian/app.json"));
+    env.mock.remove_doc(&id(".obsidian/plugins/p/main.js"));
+    let e = env.engine(share());
+    e.request_full_fetch().unwrap();
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!(r.removed, 0, "{r:?}");
+    assert_eq!(env.json(".obsidian/app.json"), json!({"a": 1}));
+    assert_eq!(env.read(".obsidian/plugins/p/main.js").unwrap(), "p();\n");
+    assert!(env.kept().is_empty());
+    // Pushed back once the fetch completed.
+    assert_eq!(content_json(&env.mock, ".obsidian/app.json"), json!({"a": 1}));
+    assert_eq!(env.mock.content(&id(".obsidian/plugins/p/main.js")).unwrap(), b"p();\n");
+    assert_eq!(r.pushed, 2, "{r:?}");
+}
+
+#[tokio::test]
+async fn removals_wait_for_an_owed_full_fetch() {
+    let env = Env::new().await;
+    env.put_hidden(".obsidian/snippets/s.css", b"s\n");
+    env.put_hidden(".obsidian/snippets/t.css", b"t\n");
+    let t = || Some(table(None, &[], &[]));
+    env.engine(t()).pull_once().await.unwrap();
+    env.delete_hidden(".obsidian/snippets/s.css");
+    let e = env.engine(t());
+    e.request_full_fetch().unwrap();
+    e.pull_once().await.unwrap();
+    let r = e.settings_report();
+    // Held while the fetch ran, removed once it completed.
+    assert_eq!(r.skipped.get("removal-held-fetch").map(|p| p.len()), Some(1), "{r:?}");
+    assert_eq!(r.removed, 1, "{r:?}");
+    assert!(env.read(".obsidian/snippets/s.css").is_none());
+}
+
+#[tokio::test]
+async fn many_removals_at_once_are_held_until_allowed() {
+    let env = Env::new().await;
+    for i in 0..12 {
+        env.put_hidden(&format!(".obsidian/snippets/s{i}.css"), b"s\n");
+    }
+    for i in 0..30 {
+        env.put_hidden(&format!(".obsidian/themes/T/f{i}.css"), b"t\n");
+    }
+    let t = || Some(table(None, &[], &[]));
+    env.engine(t()).pull_once().await.unwrap();
+    for i in 0..12 {
+        env.delete_hidden(&format!(".obsidian/snippets/s{i}.css"));
+    }
+    // 12 of 42: under half, but more than 10 at once.
+    let e = env.engine(t());
+    e.pull_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!(r.removed, 0, "{r:?}");
+    assert_eq!(r.skipped.get("removal-held-many").map(|p| p.len()), Some(12), "{r:?}");
+    assert!(env.read(".obsidian/snippets/s0.css").is_some());
+    drop(e);
+    // Allowed for one run: removed, each kept aside.
+    let e = env.engine_with(t(), |c| c.allow_mass_delete = true);
+    e.pull_once().await.unwrap();
+    assert_eq!(e.settings_report().removed, 12);
+    assert_eq!(env.kept().len(), 12);
+}
+
+#[tokio::test]
+async fn a_document_this_device_cannot_read_is_neither_taken_removed_nor_pushed() {
+    const PASS: &str = "settings test passphrase";
+    let env = Env {
+        mock: Mock::start_encrypted(PASS).await,
+        dir: tempfile::tempdir().unwrap(),
+    };
+    let pass = |c: &mut EngineConfig| c.passphrase = Some(livesync_crypto::Passphrase::new(PASS));
+    env.put_hidden_json(".obsidian/app.json", &json!({"a": 1}));
+    env.engine_with(share(), pass).sync_once().await.unwrap();
+    assert_eq!(env.json(".obsidian/app.json"), json!({"a": 1}));
+    // A new revision whose metadata this device cannot decrypt.
+    let mut d = env.mock.doc(&id(".obsidian/app.json")).unwrap();
+    d.as_object_mut().unwrap().remove("_conflicts");
+    d["eden"] = json!({"h:++encrypted-hkdf": {"data": format!("%={}", "A".repeat(80)), "epoch": 999_999}});
+    let held = env.mock.put(d);
+    env.write(".obsidian/app.json", &pretty(&json!({"a": 2})));
+    let e = env.engine_with(share(), pass);
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!(env.json(".obsidian/app.json"), json!({"a": 2}), "{r:?}");
+    assert_eq!((r.removed, r.pushed, r.written), (0, 0, 0), "{r:?}");
+    assert_eq!(r.skipped.get("cannot-be-read").map(|p| p.len()), Some(1), "{r:?}");
+    assert!(r.not_pushed.keys().any(|k| k.contains("cannot be decrypted")), "{r:?}");
+    assert_eq!(rev_of(&env.mock, ".obsidian/app.json"), held);
+    assert!(env.kept().is_empty());
 }
 
 #[tokio::test]
@@ -1016,7 +1144,10 @@ async fn mass_deletions_are_held() {
     let r = e.settings_report();
     assert_eq!(r.deleted, 0, "{r:?}");
     assert_eq!(
-        r.not_pushed.get("deletion held: 7 at once").map(|p| p.len()),
+        r.not_pushed
+            .iter()
+            .find(|(k, _)| k.starts_with("deletion held: 7 of 8 shared files missing here at once"))
+            .map(|(_, p)| p.len()),
         Some(7),
         "{r:?}"
     );
@@ -1028,6 +1159,99 @@ async fn mass_deletions_are_held() {
     let e = env.engine(share());
     e.sync_once().await.unwrap();
     assert_eq!(e.settings_report().deleted, 2);
+}
+
+#[tokio::test]
+async fn deletions_are_held_against_the_files_shared_before_the_pass() {
+    // Six of eight shared files missing here, while the server brings ten
+    // new ones that the same pass takes: still six of eight.
+    let env = Env::new().await;
+    for i in 0..8 {
+        env.put_hidden(&format!(".obsidian/snippets/s{i}.css"), b"s\n");
+    }
+    env.engine(share()).sync_once().await.unwrap();
+    let fresh: Vec<Value> = (0..10)
+        .map(|i| {
+            let path = format!(".obsidian/snippets/n{i}.css");
+            let c = chunk_file(&path, b"n\n", &SplitParams::default());
+            let pieces: Vec<&str> = c.chunks.iter().map(|(_, d)| d.as_str()).collect();
+            hidden_entry(&path, &env.mock.put_chunks(&pieces), 1, c.size, true)
+        })
+        .collect();
+    for i in 0..6 {
+        std::fs::remove_file(env.vault().join(format!(".obsidian/snippets/s{i}.css"))).unwrap();
+    }
+    // The new documents land just before the share pass lists the server
+    // (the second listing of the sync), so its own take step meets them.
+    let weak = std::sync::Arc::downgrade(&env.mock.state);
+    let listings = std::sync::atomic::AtomicUsize::new(0);
+    env.mock.state.lock().unwrap().on_request = Some(std::sync::Arc::new(move |m: &str, p: &str| {
+        if m == "GET" && p == "/db/_all_docs" && listings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            if let Some(st) = weak.upgrade() {
+                let mut st = st.lock().unwrap();
+                for d in &fresh {
+                    let _ = st.write(d.clone());
+                }
+            }
+        }
+    }));
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    env.mock.state.lock().unwrap().on_request = None;
+    let r = e.settings_report();
+    assert_eq!(r.written, 10, "the new files were taken in the pass: {r:?}");
+    assert_eq!(r.deleted, 0, "{r:?}");
+    assert!(
+        r.not_pushed.keys().any(|k| k.starts_with("deletion held: 6 of 8 ")),
+        "{r:?}"
+    );
+    drop(e);
+
+    // More than ten at once: held, however many are shared.
+    let env = Env::new().await;
+    for i in 0..40 {
+        env.put_hidden(&format!(".obsidian/snippets/s{i}.css"), b"s\n");
+    }
+    env.engine(share()).sync_once().await.unwrap();
+    for i in 0..11 {
+        std::fs::remove_file(env.vault().join(format!(".obsidian/snippets/s{i}.css"))).unwrap();
+    }
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!(r.deleted, 0, "{r:?}");
+    assert!(
+        r.not_pushed
+            .keys()
+            .any(|k| k.starts_with("deletion held: 11 of 40 ") && k.contains("--allow-mass-delete")),
+        "{r:?}"
+    );
+    drop(e);
+    // Released as the note mass-delete stop is: allowed for one run.
+    let e = env.engine_with(share(), |c| c.allow_mass_delete = true);
+    e.sync_once().await.unwrap();
+    assert_eq!(e.settings_report().deleted, 11);
+    assert_eq!(env.mock.doc(&id(".obsidian/snippets/s0.css")).unwrap()["deleted"], true);
+}
+
+#[tokio::test]
+async fn a_tombstone_is_not_revived_by_a_file_this_device_never_had() {
+    let env = Env::new().await;
+    env.put_hidden(".obsidian/snippets/z.css", b"z\n");
+    env.mock
+        .put(json!({"_id": id(".obsidian/snippets/z.css"), "_deleted": true}));
+    env.write(".obsidian/snippets/z.css", "mine\n");
+    let before = revisions(&env.mock);
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!(r.pushed, 0, "{r:?}");
+    assert!(r.not_pushed.contains_key("deleted on the server"), "{r:?}");
+    assert_eq!(
+        revisions(&env.mock)[&id(".obsidian/snippets/z.css")],
+        before[&id(".obsidian/snippets/z.css")]
+    );
+    assert_eq!(env.read(".obsidian/snippets/z.css").unwrap(), "mine\n");
 }
 
 #[tokio::test]

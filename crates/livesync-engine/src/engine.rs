@@ -779,6 +779,8 @@ pub(crate) struct Inner {
     pub(crate) may_write: AtomicBool,
     /// A settings pass is owed (`settings.rs`).
     pub(crate) settings_owed: AtomicBool,
+    /// A settings pass held removals until the full fetch completes.
+    pub(crate) settings_wait_fetch: AtomicBool,
     pub(crate) settings_report: Mutex<crate::settings::SettingsReport>,
     /// The current settings pass's report.
     pub(crate) settings_pass: Mutex<crate::settings::SettingsReport>,
@@ -1051,6 +1053,7 @@ impl Engine {
                 crypto: tokio::sync::Mutex::new(None),
                 may_write: AtomicBool::new(false),
                 settings_owed: AtomicBool::new(true),
+                settings_wait_fetch: AtomicBool::new(false),
                 settings_report: Mutex::new(Default::default()),
                 settings_pass: Mutex::new(Default::default()),
                 _vault_lock: vault_lock,
@@ -1943,6 +1946,7 @@ impl Engine {
         self.prepare_vault();
         self.catch_up(start).await?;
         self.finish_read_only_fetch()?;
+        self.settings_if_owed().await?;
         self.scope_catch_up(&old_scope).await?;
         self.filters_catch_up().await?;
         self.retry_pending(true).await?;
@@ -1965,6 +1969,8 @@ impl Engine {
                 && ix.get_meta(meta::RESOLVE_OWED)?.is_none()
             {
                 ix.delete_meta(meta::NEEDS_FETCH)?;
+                // Settings removals held for the fetch may go now.
+                self.owe_settings_after_fetch();
             }
             Ok(())
         })
@@ -3458,6 +3464,8 @@ impl Engine {
                 ix.delete_meta(meta::NEEDS_FETCH)?;
                 ix.delete_meta(meta::RESOLVE_OWED)
             })?;
+            // Settings removals held for the fetch may go now.
+            self.owe_settings_after_fetch();
             info!("full fetch complete; this node is registered and marked resolved");
         }
         self.inner.push_enabled.store(true, Ordering::SeqCst);
