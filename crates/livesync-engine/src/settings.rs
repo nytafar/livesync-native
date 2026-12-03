@@ -41,6 +41,9 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use tracing::{debug, info, warn};
 
+/// Why a file missing here is not pushed as a deletion.
+pub const NOT_SEEN_SHARED: &str = "missing here since before it was shared: a local matter, not deleted on the server";
+
 /// Why a pass does nothing while `.obsidian/` is missing here.
 pub const CONFIG_DIR_MISSING: &str = ".obsidian/ is missing here, and this device has taken settings before: nothing is taken, removed or pushed. Put .obsidian/ back, or start settings sync over (lsync vault edit VAULT --unset settings, then lsync settings set follow or share)";
 
@@ -594,6 +597,7 @@ impl Engine {
             .map(|b| (b.path.clone(), b))
             .collect();
         let shared = bases.values().filter(|b| b.content.is_some()).count();
+        self.settings_mark_seen(table, &root)?;
         let mut retry = self.settings_unlisted(table, &mut remote, &bases, &root).await?;
         if !matches!(giving, Giving::Publish { .. }) {
             retry |= self.settings_take(table, &remote, &root, &filters, shared).await?;
@@ -603,7 +607,33 @@ impl Engine {
                 .settings_give(table, &remote, &root, &filters, giving, shared)
                 .await?;
         }
+        self.settings_mark_seen(table, &root)?;
         Ok(retry)
+    }
+
+    /// Record which files this pass sees here while their item is `share`,
+    /// and forget it for items that are not: a deletion is pushed only for
+    /// a file seen here while shared, so a file that went missing while its
+    /// item was `follow` or `off` stays a local matter.
+    fn settings_mark_seen(&self, table: &SettingsTable, root: &Path) -> Result<()> {
+        let bases = self.with_index(|ix| ix.settings_bases())?;
+        let seen = self.with_index(|ix| ix.settings_seen_shared())?;
+        let (mut set, mut clear) = (Vec::new(), Vec::new());
+        for b in bases {
+            let shared = item_of(&b.path).is_some_and(|i| table.mode_of(&i) == Mode::Share);
+            let here = shared
+                && std::fs::symlink_metadata(root.join(&b.path)).is_ok_and(|m| m.is_file())
+                && !symlink_on_path(root, &b.path);
+            if here && !seen.contains(&b.path) {
+                set.push(b.path);
+            } else if !shared && seen.contains(&b.path) {
+                clear.push(b.path);
+            }
+        }
+        self.with_index(|ix| {
+            ix.set_settings_seen_shared(&set, true)?;
+            ix.set_settings_seen_shared(&clear, false)
+        })
     }
 
     /// Take from the remote. `Ok(true)`: some file is to be tried again.
@@ -1323,6 +1353,17 @@ impl Engine {
                     false
                 }
             }
+        });
+
+        // A deletion only for a file this device saw here while its item was
+        // share: one that went missing while follow or off is a local matter.
+        let seen = self.with_index(|ix| ix.settings_seen_shared())?;
+        plans.retain(|p| {
+            if p.action != Give::Delete || seen.contains(&p.path) {
+                return true;
+            }
+            self.settings_not_pushed(&p.path, NOT_SEEN_SHARED);
+            false
         });
 
         // Deletions: none when `.obsidian/` itself is gone, none when many go

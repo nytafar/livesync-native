@@ -124,7 +124,26 @@ pub fn item_states(
     filters: Option<&livesync_engine::filters::Filters>,
     max_size: Option<u64>,
 ) -> Result<Vec<ItemState>> {
+    Ok(states(vault, index, table, filters, max_size)?.0)
+}
+
+/// A file's path and state.
+type FileState = (String, String);
+
+/// [`item_states`], and the state of each file as well.
+fn states(
+    vault: &Path,
+    index: Option<&Index>,
+    table: &SettingsTable,
+    filters: Option<&livesync_engine::filters::Filters>,
+    max_size: Option<u64>,
+) -> Result<(Vec<ItemState>, Vec<FileState>)> {
     let local = local_files(vault);
+    let seen_shared = match index {
+        Some(ix) => ix.settings_seen_shared()?,
+        None => Default::default(),
+    };
+    let mut per_file = Vec::new();
     let bases: BTreeMap<String, livesync_engine::index::SettingsBase> = match index {
         Some(ix) => ix.settings_bases()?.into_iter().map(|b| (b.path.clone(), b)).collect(),
         None => BTreeMap::new(),
@@ -226,7 +245,12 @@ pub fn item_states(
                 },
                 (Some(Found::File(_)), None) if share => "to push".into(),
                 (Some(Found::File(_)), None) => "local only".into(),
-                (None, Some(b)) if b.content.is_some() && share => "to delete on the server".into(),
+                (None, Some(b)) if b.content.is_some() && share && seen_shared.contains(path.as_str()) => {
+                    "to delete on the server".into()
+                }
+                (None, Some(b)) if b.content.is_some() && share => {
+                    "missing here since before it was shared (not deleted on the server)".into()
+                }
                 (None, Some(b)) if b.content.is_some() => "removed here".into(),
                 (None, _) => continue,
             }
@@ -250,6 +274,7 @@ pub fn item_states(
                 );
             }
         }
+        per_file.push((path.clone(), state.clone()));
         items.entry(item).or_default().push(state);
     }
     for item in never.keys() {
@@ -279,6 +304,7 @@ pub fn item_states(
                 "to push: not on the server",
                 "to push",
                 "to delete on the server",
+                "missing here since before it was shared (not deleted on the server)",
                 "local override",
                 "removed here",
                 "local only",
@@ -296,7 +322,54 @@ pub fn item_states(
             files: files.get(&item).copied().unwrap_or(0),
         });
     }
-    Ok(out)
+    Ok((out, per_file))
+}
+
+/// After `settings set`: forget which files were seen while shared for
+/// items no longer share (a file missing from now on is a local matter
+/// until a pass sees it shared), and, when items became share, say what the
+/// next sync pushes.
+fn after_set(ctx: &Setup, name: &str, v: &livesync_host::config::Vault, t: &SettingsTable, mode: Mode) -> Result<()> {
+    let index_path = v.state_path(name, &ctx.dirs).join("index.sqlite");
+    let ix = if index_path.exists() {
+        Some(Index::open(&index_path)?)
+    } else {
+        None
+    };
+    if let Some(ix) = &ix {
+        let unshared: Vec<String> = ix
+            .settings_seen_shared()?
+            .into_iter()
+            .filter(|p| item_of(p).is_none_or(|i| t.mode_of(&i) != Mode::Share))
+            .collect();
+        ix.set_settings_seen_shared(&unshared, false)?;
+    }
+    if mode != Mode::Share {
+        return Ok(());
+    }
+    let folder = v.folder_path(&ctx.dirs);
+    let filters = vault_filters(v, &folder, ix.as_ref());
+    let max_size = v.max_size_mb.filter(|m| *m > 0).map(|m| m * 1024 * 1024);
+    let (_, files) = states(&folder, ix.as_ref(), t, filters.as_ref(), max_size)?;
+    let push: Vec<&(String, String)> = files
+        .iter()
+        .filter(|(p, s)| {
+            (s.starts_with("to push") || s == "to delete on the server")
+                && item_of(p).is_some_and(|i| t.mode_of(&i) == Mode::Share)
+        })
+        .collect();
+    if push.is_empty() {
+        println!("the next sync pushes nothing: the share files here match the server's");
+        return Ok(());
+    }
+    println!(
+        "the next sync pushes {} file(s) that differ from the server's:",
+        push.len()
+    );
+    for (p, s) in push {
+        println!("  {p}  ({s})");
+    }
+    Ok(())
 }
 
 /// How long ago `ms` (since the epoch) was, roughly.
@@ -400,7 +473,9 @@ pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: Se
                 }
             }
             if new_table {
-                println!("settings sync is on for vault {name}: .obsidian/ is taken from the server, item by item");
+                println!(
+                    "settings sync is on for vault {name}: .obsidian/ is synced item by item, as the table below says"
+                );
             }
             println!("[vault.{name}.settings]");
             println!("  default  {}", t.default_mode().as_str());
@@ -409,6 +484,7 @@ pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: Se
                     println!("  {label:<8} {}", l.join(", "));
                 }
             }
+            after_set(ctx, &name, &saved.vault[&name], &t, mode)?;
             service::config_changed(ctx, &Change::Vault(name));
             Ok(0)
         }
@@ -680,6 +756,11 @@ mod tests {
         w(".obsidian/appearance.json", r#"{"x":2}"#);
         base(".obsidian/appearance.json", r#"{"x":1}"#);
         base(".obsidian/snippets/gone.css", "g");
+        // Seen here while shared: missing now, a deletion to push. Never
+        // seen shared: a local matter.
+        ix.set_settings_seen_shared(&[".obsidian/snippets/gone.css".into()], true)
+            .unwrap();
+        base(".obsidian/snippets/unseen.css", "u");
         // The remote list names a plugin that is off here: read-only.
         w(".obsidian/community-plugins.json", r#"["dataview","calendar"]"#);
         base(".obsidian/community-plugins.json", r#"["dataview","git"]"#);
@@ -777,6 +858,10 @@ mod tests {
         assert_eq!(get("config/hotkeys.json"), "to push");
         assert_eq!(get("config/appearance.json"), "local override");
         assert_eq!(get("snippet/gone.css"), "to delete on the server");
+        assert_eq!(
+            get("snippet/unseen.css"),
+            "missing here since before it was shared (not deleted on the server)"
+        );
         let l = get("config/community-plugins.json");
         assert!(
             l.starts_with("local override; read-only here (the list hides 1 plugin: git)"),

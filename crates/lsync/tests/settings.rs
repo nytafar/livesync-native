@@ -138,7 +138,12 @@ async fn settings_sync_through_the_cli() {
     assert!(v["settings"]["last_pass_ms"].is_i64(), "{v}");
 
     // Snippets shared: the new one is pushed, the follow override is not.
-    m.ok(&["--vault", "notes", "settings", "set", "share", "snippet/*"]);
+    let out = m.ok(&["--vault", "notes", "settings", "set", "share", "snippet/*"]);
+    assert!(
+        out.contains("the next sync pushes 1 file(s) that differ from the server's:")
+            && out.contains("  .obsidian/snippets/mine.css  (to push)"),
+        "{out}"
+    );
     let ls = m.ok(&["--vault", "notes", "settings", "ls"]);
     assert!(ls.contains("snippet/mine.css") && ls.contains("to push"), "{ls}");
     let out = m.ok(&["--vault", "notes", "sync"]);
@@ -259,4 +264,24 @@ async fn a_missing_settings_folder_stops_settings_sync_until_it_starts_over() {
     m.ok(&["--vault", "notes", "sync"]);
     assert_eq!(m.read(".obsidian/app.json").as_deref(), Some(r#"{"theme":"dark"}"#));
     assert_eq!(m.read(".obsidian/snippets/wide.css").as_deref(), Some("wide {}\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_removed_while_followed_is_not_deleted_once_shared_again() {
+    let mock = Mock::start().await;
+    put_hidden(&mock, ".obsidian/snippets/wide.css", "wide {}\n");
+    put_hidden(&mock, ".obsidian/app.json", r#"{"theme":"dark"}"#);
+    let m = Machine::new();
+    m.import(&mock);
+    m.ok(&["--vault", "notes", "settings", "set", "share"]);
+    m.ok(&["--vault", "notes", "sync"]);
+    // Followed, removed, shared again, with no sync in between.
+    m.ok(&["--vault", "notes", "settings", "set", "follow", "snippet/wide.css"]);
+    std::fs::remove_file(m.vault().join(".obsidian/snippets/wide.css")).unwrap();
+    let out = m.ok(&["--vault", "notes", "settings", "set", "share", "snippet/wide.css"]);
+    assert!(out.contains("the next sync pushes nothing"), "{out}");
+    let out = m.ok(&["--vault", "notes", "sync"]);
+    assert!(out.contains("a local matter, not deleted on the server"), "{out}");
+    let d = mock.doc(&hidden_doc_id(".obsidian/snippets/wide.css", true)).unwrap();
+    assert!(d.get("deleted").is_none(), "{d}");
 }

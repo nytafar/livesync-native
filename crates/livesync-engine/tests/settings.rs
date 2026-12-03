@@ -949,6 +949,46 @@ async fn a_missing_settings_folder_stops_the_pass() {
     assert_eq!(env.json(".obsidian/app.json"), json!({"theme": "light"}));
 }
 
+#[tokio::test]
+async fn a_file_that_went_missing_while_not_shared_is_never_deleted_remotely() {
+    let env = Env::new().await;
+    for f in ["a", "b", "c"] {
+        env.put_hidden(&format!(".obsidian/snippets/{f}.css"), b"x {}\n");
+    }
+    env.engine(share()).sync_once().await.unwrap();
+    // a gone while following, b while off; c shared throughout.
+    let follow_a = || {
+        Some(SettingsTable {
+            follow: vec!["snippet/a.css".into()],
+            ..table(Some(Mode::Share), &[], &[])
+        })
+    };
+    std::fs::remove_file(env.vault().join(".obsidian/snippets/a.css")).unwrap();
+    env.engine(follow_a()).sync_once().await.unwrap();
+    let off_b = || Some(table(Some(Mode::Share), &["snippet/b.css"], &[]));
+    env.engine(off_b()).sync_once().await.unwrap();
+    std::fs::remove_file(env.vault().join(".obsidian/snippets/b.css")).unwrap();
+    env.engine(off_b()).sync_once().await.unwrap();
+    assert!(env.read(".obsidian/snippets/a.css").is_none());
+    // Shared again, and c deleted now: only c's deletion is pushed.
+    std::fs::remove_file(env.vault().join(".obsidian/snippets/c.css")).unwrap();
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!(r.deleted, 1, "{r:?}");
+    assert_eq!(
+        r.not_pushed
+            .get(livesync_engine::settings::NOT_SEEN_SHARED)
+            .map(|p| p.len()),
+        Some(2),
+        "{r:?}"
+    );
+    for (f, deleted) in [("a", false), ("b", false), ("c", true)] {
+        let d = env.mock.doc(&id(&format!(".obsidian/snippets/{f}.css"))).unwrap();
+        assert_eq!(d.get("deleted") == Some(&json!(true)), deleted, "{f}: {d}");
+    }
+}
+
 fn no_doc_writes(m: &Mock) -> bool {
     m.writes().iter().all(|(_, p)| p.contains("/_local/"))
 }

@@ -295,7 +295,10 @@ CREATE TABLE IF NOT EXISTS settings_base (
     remote  BLOB,
     content BLOB,
     seen_ms INTEGER NOT NULL,
-    pushed  INTEGER NOT NULL DEFAULT 0
+    pushed  INTEGER NOT NULL DEFAULT 0,
+    -- A pass saw the file here while its item was share (kept apart from
+    -- the base: writing a base leaves it as it is).
+    seen_shared INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -457,9 +460,12 @@ impl Index {
     /// the settings-sync branch): added where missing, defaulting to 0.
     fn add_settings_columns(&self) -> rusqlite::Result<()> {
         let has = |table: &str, col: &str| self.conn.prepare(&format!("SELECT {col} FROM {table} LIMIT 0")).is_ok();
-        if !has("settings_base", "pushed") {
-            self.conn
-                .execute_batch("ALTER TABLE settings_base ADD COLUMN pushed INTEGER NOT NULL DEFAULT 0;")?;
+        for col in ["pushed", "seen_shared"] {
+            if !has("settings_base", col) {
+                self.conn.execute_batch(&format!(
+                    "ALTER TABLE settings_base ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0;"
+                ))?;
+            }
         }
         Ok(())
     }
@@ -670,6 +676,29 @@ impl Index {
                 ix.conn.execute(
                     "INSERT INTO settings_remote(path, doc_id, rev, size, deleted, seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![r.path, r.doc_id, r.rev, r.size as i64, r.deleted, r.seen_ms],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The paths whose file a pass saw here while their item was `share`:
+    /// the only ones a missing file is pushed as a deletion for.
+    pub fn settings_seen_shared(&self) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT path FROM settings_base WHERE seen_shared != 0")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// Set or clear [`Index::settings_seen_shared`] for `paths` with a base.
+    pub fn set_settings_seen_shared(&self, paths: &[String], seen: bool) -> rusqlite::Result<()> {
+        self.atomically(|ix| {
+            for p in paths {
+                ix.conn.execute(
+                    "UPDATE settings_base SET seen_shared = ?2 WHERE path = ?1",
+                    params![p, seen],
                 )?;
             }
             Ok(())
@@ -1008,6 +1037,11 @@ mod tests {
         let ix = Index::open(&p).unwrap();
         let b = ix.settings_bases().unwrap();
         assert_eq!((b.len(), b[0].pushed), (1, false));
+        assert!(ix.settings_seen_shared().unwrap().is_empty());
+        // Kept apart from the base: writing the base leaves it.
+        ix.set_settings_seen_shared(&[".obsidian/a.json".into()], true).unwrap();
+        ix.set_settings_base(&b[0]).unwrap();
+        assert_eq!(ix.settings_seen_shared().unwrap().len(), 1);
     }
 
     #[test]
