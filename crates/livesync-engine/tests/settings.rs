@@ -701,6 +701,100 @@ async fn a_document_this_device_cannot_read_is_neither_taken_removed_nor_pushed(
     assert!(r.not_pushed.keys().any(|k| k.contains("cannot be decrypted")), "{r:?}");
     assert_eq!(rev_of(&env.mock, ".obsidian/app.json"), held);
     assert!(env.kept().is_empty());
+    drop(e);
+    // Nor does publish replace it: the passphrase here may be the wrong one.
+    let r = env.engine_with(share(), pass).settings_publish(false).await.unwrap();
+    assert_eq!(r.pushed, 0, "{r:?}");
+    assert!(
+        r.not_pushed.keys().any(|k| k.contains("passphrase here may differ")),
+        "{r:?}"
+    );
+    assert_eq!(rev_of(&env.mock, ".obsidian/app.json"), held);
+}
+
+#[tokio::test]
+async fn a_version_with_a_missing_chunk_is_left_by_a_sync_and_repaired_by_publish() {
+    use livesync_engine::settings::MISSING_CHUNK_WAY_OUT;
+    let env = Env::new().await;
+    let app = ".obsidian/app.json";
+    env.put_hidden_json(app, &json!({"a": 1}));
+    env.engine(share()).sync_once().await.unwrap();
+    // A new revision whose chunk never reached the server, and an edit here.
+    env.mock.put(hidden_entry(
+        app,
+        &["h:never-written".to_string()],
+        1_800_000_000_000,
+        9,
+        true,
+    ));
+    env.write(app, &pretty(&json!({"a": 2})));
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!(env.json(app), json!({"a": 2}), "{r:?}");
+    assert_eq!(r.skipped.get("missing-chunk").map(|p| p.len()), Some(1), "{r:?}");
+    assert!(
+        r.not_pushed.get(MISSING_CHUNK_WAY_OUT).is_some_and(|p| p.contains(app)),
+        "{r:?}"
+    );
+    assert!(MISSING_CHUNK_WAY_OUT.contains("lsync settings publish"));
+    drop(e);
+    // The dry run says it repairs it; publish does.
+    let r = env.engine(share()).settings_publish(true).await.unwrap();
+    assert_eq!(r.published, vec![(app.to_string(), "repair".to_string())], "{r:?}");
+    let r = env.engine(share()).settings_publish(false).await.unwrap();
+    assert_eq!((r.pushed, r.published.len()), (1, 1), "{r:?}");
+    assert_eq!(content_json(&env.mock, app), json!({"a": 2}));
+}
+
+#[tokio::test]
+async fn publish_never_replaces_a_version_that_cannot_be_decrypted() {
+    const PASS: &str = "settings test passphrase";
+    let env = Env {
+        mock: Mock::start_encrypted(PASS).await,
+        dir: tempfile::tempdir().unwrap(),
+    };
+    let pass = |c: &mut EngineConfig| c.passphrase = Some(livesync_crypto::Passphrase::new(PASS));
+    let app = ".obsidian/app.json";
+    env.put_hidden_json(app, &json!({"a": 1}));
+    env.engine_with(share(), pass).sync_once().await.unwrap();
+    // A new revision whose chunk does not decrypt (written with another
+    // passphrase, or damaged), and an edit here.
+    env.put_hidden_json(app, &json!({"a": 3}));
+    let chunk = env.mock.doc(&id(app)).unwrap()["children"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut c = env.mock.doc(&chunk).unwrap();
+    let data = c["data"].as_str().unwrap().to_string();
+    let i = data.len() / 2;
+    let flipped = if &data[i..i + 1] == "A" { "B" } else { "A" };
+    c["data"] = json!(format!("{}{flipped}{}", &data[..i], &data[i + 1..]));
+    c.as_object_mut().unwrap().remove("_conflicts");
+    env.mock.put(c);
+    env.write(app, &pretty(&json!({"a": 2})));
+    let e = env.engine_with(share(), pass);
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!(r.skipped.get("cannot-be-decrypted").map(|p| p.len()), Some(1), "{r:?}");
+    assert!(
+        r.not_pushed
+            .keys()
+            .any(|k| k.contains("cannot be decrypted here") && k.contains("passphrase here may differ")),
+        "{r:?}"
+    );
+    drop(e);
+    let r = env.engine_with(share(), pass).settings_publish(true).await.unwrap();
+    assert!(r.published.is_empty(), "{r:?}");
+    assert!(
+        r.not_pushed
+            .keys()
+            .any(|k| k.contains("publish does not replace it") && k.contains("passphrase here may differ")),
+        "{r:?}"
+    );
+    let r = env.engine_with(share(), pass).settings_publish(false).await.unwrap();
+    assert_eq!(r.pushed, 0, "{r:?}");
+    assert_eq!(env.json(app), json!({"a": 2}));
 }
 
 #[tokio::test]

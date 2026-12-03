@@ -50,6 +50,8 @@ fn skip_label(why: &str) -> &str {
         "never-synced" => "never synced",
         "off" => "off here",
         "cannot-be-read" => "it cannot be read",
+        "missing-chunk" => "a chunk of it is missing on the server",
+        "cannot-be-decrypted" => "it cannot be decrypted here",
         "not-a-plugin-list" => "not a list of plugin IDs",
         "unsafe-path" => "an unsafe path",
         other => other,
@@ -77,6 +79,10 @@ pub const NOT_CREATED_BY_SYNC: &str =
 /// What creating `community-plugins.json` on the server means, said by
 /// `publish` (its dry run too).
 pub const PLUGIN_LIST_CREATED: &str = "the server has no plugin list, so publishing creates it from this device's. A plugin device with Hidden File Sync applies this list as it is, at once; it does not name obsidian-livesync and does not enable LiveSync, so LiveSync is switched off on such a device until it is enabled there again";
+
+/// What replacing an unreadable `community-plugins.json` (a chunk of it
+/// missing on the server) means, said as [`PLUGIN_LIST_CREATED`] is.
+pub const PLUGIN_LIST_REPAIRED: &str = "the server's plugin list cannot be read (a chunk of it is missing), so publishing replaces it with this device's. A plugin device with Hidden File Sync applies this list as it is, at once; it does not name obsidian-livesync and does not enable LiveSync, so LiveSync is switched off on such a device until it is enabled there again";
 
 /// Where the copies of replaced local versions go, in the state folder.
 pub const KEPT_DIR: &str = "settings-kept";
@@ -115,7 +121,9 @@ pub struct SettingsReport {
     /// `share` files not pushed, by why (open conflicts, the remote moved,
     /// a read-only plugin list, held deletions, ...): the paths.
     pub not_pushed: BTreeMap<String, BTreeSet<String>>,
-    /// What `publish` replaced or would replace: (path, what).
+    /// What `publish` replaced or would replace: (path, what), what being
+    /// `create`, `replace`, or `repair` (a version a chunk of which is
+    /// missing on the server, which nothing can read).
     pub published: Vec<(String, String)>,
     /// Files to try again at the next pass (a local edit raced the write,
     /// a chunk was missing, an I/O error).
@@ -160,7 +168,7 @@ pub fn is_loud_skip(why: &str) -> bool {
     LOUD_SKIPS.contains(&why)
 }
 
-const LOUD_SKIPS: [&str; 9] = [
+const LOUD_SKIPS: [&str; 11] = [
     "too-large",
     "symlink",
     "not-a-file",
@@ -168,6 +176,8 @@ const LOUD_SKIPS: [&str; 9] = [
     "unsafe-path",
     "not-on-server",
     "cannot-be-read",
+    "missing-chunk",
+    "cannot-be-decrypted",
     "removal-held-fetch",
     "removal-held-many",
 ];
@@ -294,7 +304,38 @@ pub(crate) enum Giving {
 
 /// One file the pass looks at.
 /// A file's remote content (`None`: deleted), or why it could not be put together.
-type Fetched = std::result::Result<Option<Vec<u8>>, String>;
+type Fetched = std::result::Result<Option<Vec<u8>>, (&'static str, String)>;
+
+/// What the passphrase has to do with a version that cannot be decrypted.
+pub const PASSPHRASE_MAY_DIFFER: &str = "the passphrase here may differ from the one that wrote it";
+
+/// Why a sync does not push over a version a chunk of which is missing on
+/// the server, and what does.
+pub const MISSING_CHUNK_WAY_OUT: &str = "the server's version cannot be read: a chunk of it is missing on the server; `lsync settings publish` replaces it with this device's";
+
+/// Why the server's version of `d` cannot be put together from `chunks`,
+/// as a skip key: a chunk that failed to decrypt (`cannot-be-decrypted`),
+/// else one that is not on the server or not a chunk (`missing-chunk`),
+/// else anything else (`cannot-be-read`).
+fn unreadable_key(d: &FileDoc, chunks: &crate::engine::Chunks) -> &'static str {
+    let fetched = |c: &String| !d.eden.contains_key(c);
+    if d.children
+        .iter()
+        .filter(|c| fetched(c))
+        .any(|c| chunks.failed.contains_key(c))
+    {
+        "cannot-be-decrypted"
+    } else if d
+        .children
+        .iter()
+        .filter(|c| fetched(c))
+        .any(|c| !chunks.data.contains_key(c))
+    {
+        "missing-chunk"
+    } else {
+        "cannot-be-read"
+    }
+}
 
 struct Work {
     path: String,
@@ -541,9 +582,10 @@ impl Engine {
                 if let Some(u) = &row.undecryptable {
                     held_or_stop(u)?;
                     warn!("settings: {key}: {}; left alone", u.error);
-                    listing
-                        .unreadable
-                        .insert(key.clone(), format!("it cannot be decrypted ({})", u.error));
+                    listing.unreadable.insert(
+                        key.clone(),
+                        format!("it cannot be decrypted ({}): {PASSPHRASE_MAY_DIFFER}", u.error),
+                    );
                     continue;
                 }
                 let Some(doc) = row.doc.filter(|d| !d.is_null()) else {
@@ -997,7 +1039,10 @@ impl Engine {
                 Some(d) if d.deleted => Ok(None),
                 Some(d) => match &w.base {
                     Some(b) if b.rev == d.rev && b.doc_id == d.id => Ok(b.remote.clone()),
-                    _ => self.assemble(d, &chunks).map(Some),
+                    _ => self
+                        .assemble(d, &chunks)
+                        .map(Some)
+                        .map_err(|why| (unreadable_key(d, &chunks), why)),
                 },
             };
             ready.push((w, content));
@@ -1009,10 +1054,10 @@ impl Engine {
             for (w, content) in ready {
                 match content {
                     Ok(remote) => retry |= this.settings_apply(&table, &root, w, remote)?,
-                    Err(why) => {
+                    Err((key, why)) => {
                         // Neither taken nor removed: the file and its base stay.
                         warn!("settings: {}: not taken ({why}); tried again later", w.path);
-                        this.settings_skip(&w.path, "cannot-be-read");
+                        this.settings_skip(&w.path, key);
                         this.settings_count(|r| r.retry += 1);
                         retry = true;
                     }
@@ -1546,6 +1591,13 @@ impl Engine {
                         // take left it alone for a reason another pass does
                         // not change (over the size limit, a symlink, ...).
                         match not_taken.get(path) {
+                            Some(why) if why == "missing-chunk" => self.settings_not_pushed(path, MISSING_CHUNK_WAY_OUT),
+                            Some(why) if why == "cannot-be-decrypted" => self.settings_not_pushed(
+                                path,
+                                &format!(
+                                    "the server's version cannot be decrypted here ({PASSPHRASE_MAY_DIFFER}); nothing is pushed over it"
+                                ),
+                            ),
                             Some(why) => self.settings_not_pushed(
                                 path,
                                 &format!("the server's version is not taken here ({})", skip_label(why)),
@@ -1578,6 +1630,7 @@ impl Engine {
                 action,
                 // `publish` replaces the server's, deletions included.
                 over_tombstone: over_tombstone || publish,
+                repair: false,
                 local,
                 remote_raw: base
                     .filter(|b| doc.is_some_and(|d| b.rev == d.rev))
@@ -1617,6 +1670,18 @@ impl Engine {
                     if p.remote_raw.is_none() {
                         match self.assemble(d, &chunks) {
                             Ok(b) => p.remote_raw = Some(b),
+                            // A chunk missing on the server: nothing can read
+                            // that version, and publishing replaces it.
+                            Err(_) if unreadable_key(d, &chunks) == "missing-chunk" => p.repair = true,
+                            Err(_) if unreadable_key(d, &chunks) == "cannot-be-decrypted" => {
+                                self.settings_not_pushed(
+                                    &p.path,
+                                    &format!(
+                                        "the server's version cannot be decrypted here, so publish does not replace it: {PASSPHRASE_MAY_DIFFER}"
+                                    ),
+                                );
+                                continue;
+                            }
                             Err(why) => {
                                 self.settings_not_pushed(
                                     &p.path,
@@ -1653,7 +1718,9 @@ impl Engine {
             }
             let live = p.doc.as_ref().is_some_and(|d| !d.deleted);
             let verdict = match (&p.action, &p.local) {
-                (Give::Push, Some((l, _))) if live => plugin_list_pushable(p.remote_raw.as_deref(), l, &hides),
+                (Give::Push, Some((l, _))) if live && !p.repair => {
+                    plugin_list_pushable(p.remote_raw.as_deref(), l, &hides)
+                }
                 (Give::Push, Some((l, _))) if publish => plugin_list_creatable(l, &hides),
                 (Give::Push, Some(_)) => Err(NOT_CREATED_BY_SYNC.to_string()),
                 _ => Err("the plugin list is never deleted remotely".to_string()),
@@ -1770,11 +1837,20 @@ impl Engine {
         }
         let what = match (&p.action, &current) {
             (Give::Delete, _) => "delete",
-            (_, Some(v)) if !v.get("deleted").and_then(Value::as_bool).unwrap_or(false) => "replace",
+            (_, Some(v)) if !v.get("deleted").and_then(Value::as_bool).unwrap_or(false) => {
+                if p.repair {
+                    "repair"
+                } else {
+                    "replace"
+                }
+            }
             _ => "create",
         };
         if publish && p.path == PLUGIN_LIST && what == "create" {
             warn!("settings: {PLUGIN_LIST}: {PLUGIN_LIST_CREATED}");
+        }
+        if publish && p.path == PLUGIN_LIST && what == "repair" {
+            warn!("settings: {PLUGIN_LIST}: {PLUGIN_LIST_REPAIRED}");
         }
         if dry_run {
             self.settings_count(|r| r.published.push((p.path.clone(), what.to_string())));
@@ -1868,6 +1944,9 @@ struct Plan {
     local: Option<(Vec<u8>, i64)>,
     /// The remote content at the listed revision, when known.
     remote_raw: Option<Vec<u8>>,
+    /// `publish` replaces a version a chunk of which is missing on the
+    /// server ("repair").
+    repair: bool,
 }
 
 /// Regular files under `.obsidian/`, by vault path. Symlinks are not

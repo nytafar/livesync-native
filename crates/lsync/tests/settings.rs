@@ -423,3 +423,38 @@ async fn names_with_control_characters_are_refused_and_never_printed_raw() {
     assert_eq!(names.len(), 2, "{names:?}");
     assert_eq!(hidden_ids(&mock), before);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_with_a_missing_chunk_is_named_and_publish_repairs_it() {
+    let mock = Mock::start().await;
+    put_hidden(&mock, ".obsidian/app.json", r#"{"theme":"dark"}"#);
+    let m = Machine::new();
+    m.import(&mock);
+    m.ok(&["--vault", "notes", "settings", "set", "share"]);
+    m.ok(&["--vault", "notes", "sync"]);
+    // A revision whose chunk never reached the server, and an edit here.
+    mock.put(hidden_entry(
+        ".obsidian/app.json",
+        &["h:never-written".to_string()],
+        1_800_000_000_000,
+        9,
+        true,
+    ));
+    m.write(".obsidian/app.json", r#"{"theme":"light"}"#);
+    let out = m.ok(&["--vault", "notes", "sync"]);
+    assert!(out.contains("`lsync settings publish` replaces it"), "{out}");
+    let ls = m.ok(&["--vault", "notes", "settings", "ls"]);
+    assert!(
+        ls.contains("config/app.json") && ls.contains("the server's version cannot be read (a chunk of it is missing)"),
+        "{ls}"
+    );
+    assert!(!ls.contains("not taken yet"), "{ls}");
+    let out = m.ok(&["--vault", "notes", "settings", "publish", "--dry-run"]);
+    assert!(
+        out.contains("  repair   .obsidian/app.json") && out.contains("repair: the server's version cannot be read"),
+        "{out}"
+    );
+    let out = m.ok(&["--vault", "notes", "settings", "publish"]);
+    assert!(out.contains("repaired .obsidian/app.json"), "{out}");
+    assert_eq!(remote_json(&mock, ".obsidian/app.json"), json!({"theme": "light"}));
+}

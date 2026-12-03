@@ -129,6 +129,12 @@ pub struct ItemState {
     pub files: usize,
 }
 
+/// A file whose version on the server the last pass could not read.
+const UNREADABLE: &str = "the server's version cannot be read";
+
+/// What `publish` does to a version that cannot be read.
+const REPAIR: &str = "the server's version cannot be read (a chunk of it is missing on the server); publishing replaces it with this device's";
+
 /// A share file the last pass did not push: the server's document has
 /// conflicting revisions.
 const CONFLICTED: &str = "open conflicts on the server: nothing pushed until they are resolved (on a plugin device)";
@@ -221,13 +227,22 @@ fn states(
         None => Default::default(),
     };
     let mut per_file = Vec::new();
-    // What the last pass found blocking: open conflicts on the server.
-    let conflicted: std::collections::BTreeSet<String> = match index {
-        Some(ix) => livesync_engine::settings::last_pass_report(ix)?
-            .and_then(|r| r.not_pushed.get(livesync_engine::settings::OPEN_CONFLICTS).cloned())
-            .unwrap_or_default(),
-        None => Default::default(),
+    // What the last pass found blocking: open conflicts on the server, and
+    // versions there it could not read (by why).
+    let last = match index {
+        Some(ix) => livesync_engine::settings::last_pass_report(ix)?,
+        None => None,
     };
+    let conflicted: std::collections::BTreeSet<String> = last
+        .as_ref()
+        .and_then(|r| r.not_pushed.get(livesync_engine::settings::OPEN_CONFLICTS).cloned())
+        .unwrap_or_default();
+    let unreadable: BTreeMap<String, String> = last
+        .iter()
+        .flat_map(|r| &r.skipped)
+        .filter(|(why, _)| ["missing-chunk", "cannot-be-decrypted", "cannot-be-read"].contains(&why.as_str()))
+        .flat_map(|(why, paths)| paths.iter().map(move |p| (p.clone(), why.clone())))
+        .collect();
     let bases: BTreeMap<String, livesync_engine::index::SettingsBase> = match index {
         Some(ix) => ix.settings_bases()?.into_iter().map(|b| (b.path.clone(), b)).collect(),
         None => BTreeMap::new(),
@@ -298,6 +313,18 @@ fn states(
                 "over the size limit ({n} bytes; max_size_mb is {} MB)",
                 m / (1024 * 1024)
             )
+        } else if let Some(why) = unreadable.get(path.as_str()) {
+            match why.as_str() {
+                "missing-chunk" if share => format!(
+                    "{UNREADABLE} (a chunk of it is missing): `lsync settings publish` replaces it with this device's"
+                ),
+                "missing-chunk" => format!("{UNREADABLE} (a chunk of it is missing); kept as it is here"),
+                "cannot-be-decrypted" => format!(
+                    "{UNREADABLE} here (it cannot be decrypted: {})",
+                    livesync_engine::settings::PASSPHRASE_MAY_DIFFER
+                ),
+                _ => format!("{UNREADABLE} here, as of the last sync"),
+            }
         } else if on_server.is_some() && !taken {
             "on the server, not taken yet".into()
         } else {
@@ -386,6 +413,8 @@ fn states(
         } else if let Some(s) = states.iter().find(|s| s.starts_with("over the size limit")) {
             s.clone()
         } else if let Some(s) = states.iter().find(|s| s.contains("read-only here")) {
+            s.clone()
+        } else if let Some(s) = states.iter().find(|s| s.starts_with(UNREADABLE)) {
             s.clone()
         } else {
             [
@@ -704,12 +733,15 @@ fn publish(
         out.print()?;
         return Ok(0);
     }
-    if r.published.iter().any(|(p, what)| p == PLUGIN_LIST && what == "create") {
-        say!(
-            out,
-            "note: {PLUGIN_LIST}: {}",
-            livesync_engine::settings::PLUGIN_LIST_CREATED
-        );
+    for (p, what) in &r.published {
+        let note = match what.as_str() {
+            "create" => livesync_engine::settings::PLUGIN_LIST_CREATED,
+            "repair" => livesync_engine::settings::PLUGIN_LIST_REPAIRED,
+            _ => continue,
+        };
+        if p == PLUGIN_LIST {
+            say!(out, "note: {PLUGIN_LIST}: {note}");
+        }
     }
     publish_text(&mut out, &r, dry_run);
     details(&mut out, &r, "  ");
@@ -729,6 +761,9 @@ fn publish_text(out: &mut Out, r: &livesync_engine::settings::SettingsReport, dr
         );
         for (p, what) in &r.published {
             say!(out, "  {what:<8} {p}");
+        }
+        if r.published.iter().any(|(_, what)| what == "repair") {
+            say!(out, "repair: {REPAIR}");
         }
         say!(out, "run `lsync settings publish` without --dry-run to write them");
         if waiting > 0 {
@@ -753,6 +788,15 @@ fn publish_text(out: &mut Out, r: &livesync_engine::settings::SettingsReport, dr
             out,
             "published {d} file(s) to the server; {n} file(s) held back (below)"
         ),
+    }
+    let repaired: Vec<&str> = r
+        .published
+        .iter()
+        .filter(|(_, what)| what == "repair")
+        .map(|(p, _)| p.as_str())
+        .collect();
+    if !dry_run && !repaired.is_empty() {
+        say!(out, "repaired {}: {REPAIR}", repaired.join(", "));
     }
 }
 
@@ -830,6 +874,12 @@ fn details(out: &mut Out, r: &livesync_engine::settings::SettingsReport, pad: &s
             "unsafe-path" => "an unsafe path, or an ID that is not its path's; never taken",
             "not-on-server" => "not on the server (kept here, nothing removed)",
             "cannot-be-read" => "the server's document cannot be read here (kept as it is)",
+            "missing-chunk" => {
+                "a chunk of the server's version is missing there (kept as it is here; for a share item, `lsync settings publish` replaces it)"
+            }
+            "cannot-be-decrypted" => {
+                "the server's version cannot be decrypted here (kept as it is; the passphrase here may differ from the one that wrote it)"
+            }
             "removal-held-fetch" => "deleted on the server; removal held until the full fetch completes",
             "removal-held-many" => {
                 "deleted on the server, too many within 10 minutes; removal held until allowed (allow mass deletes if this is intended: lsync sync --allow-mass-delete)"
