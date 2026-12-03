@@ -1040,6 +1040,123 @@ async fn files_differing_only_in_case_are_reported_not_retried() {
     assert_eq!(e.settings_report().pushed, 1, "{:?}", e.settings_report());
 }
 
+#[tokio::test]
+async fn a_file_turned_symlink_here_is_never_read_or_pushed() {
+    let env = Env::new().await;
+    env.put_hidden(".obsidian/plugins/dev/main.js", b"remote();\n");
+    env.put_hidden(".obsidian/snippets/x.css", b"x {}\n");
+    env.engine(share()).sync_once().await.unwrap();
+    // Both become links to files outside the vault, with other content.
+    let checkout = env.dir.path().join("checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(checkout.join("main.js"), "local();\n").unwrap();
+    std::fs::remove_dir_all(env.vault().join(".obsidian/plugins/dev")).unwrap();
+    std::os::unix::fs::symlink(&checkout, env.vault().join(".obsidian/plugins/dev")).unwrap();
+    let outside = env.dir.path().join("outside.css");
+    std::fs::write(&outside, "outside {}\n").unwrap();
+    std::fs::remove_file(env.vault().join(".obsidian/snippets/x.css")).unwrap();
+    std::os::unix::fs::symlink(&outside, env.vault().join(".obsidian/snippets/x.css")).unwrap();
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!((r.pushed, r.deleted), (0, 0), "{r:?}");
+    assert_eq!(r.not_pushed.get("a symlink here").map(|p| p.len()), Some(2), "{r:?}");
+    assert_eq!(
+        env.mock.content(&id(".obsidian/plugins/dev/main.js")).unwrap(),
+        b"remote();\n"
+    );
+    assert_eq!(env.mock.content(&id(".obsidian/snippets/x.css")).unwrap(), b"x {}\n");
+}
+
+#[tokio::test]
+async fn a_folder_turned_symlink_during_a_pass_is_neither_written_nor_removed_through() {
+    let env = Env::new().await;
+    env.put_hidden(".obsidian/plugins/dev/main.js", b"v1();\n");
+    env.put_hidden_json(".obsidian/plugins/dev/data.json", &json!({"a": 1}));
+    let follow = || Some(table(Some(Mode::Follow), &[], &[]));
+    env.engine(follow()).sync_once().await.unwrap();
+    assert_eq!(env.read(".obsidian/plugins/dev/main.js").as_deref(), Some("v1();\n"));
+    // On the server: a change to one file, a deletion of the other.
+    env.put_hidden(".obsidian/plugins/dev/main.js", b"v2();\n");
+    env.delete_hidden(".obsidian/plugins/dev/data.json");
+    // After the first look and before the write, the folder becomes a link
+    // to a checkout outside the vault (when the chunks are fetched).
+    let dev = env.vault().join(".obsidian/plugins/dev");
+    let checkout = env.dir.path().join("checkout");
+    let (d, c) = (dev.clone(), checkout.clone());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    env.mock.state.lock().unwrap().on_request = Some(std::sync::Arc::new(move |m: &str, p: &str| {
+        if m == "POST" && p == "/db/_all_docs" && !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::rename(&d, &c).unwrap();
+            std::os::unix::fs::symlink(&c, &d).unwrap();
+        }
+    }));
+    let e = env.engine(follow());
+    e.sync_once().await.unwrap();
+    env.mock.state.lock().unwrap().on_request = None;
+    assert!(std::fs::symlink_metadata(&dev).unwrap().file_type().is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("main.js")).unwrap(),
+        "v1();\n",
+        "written through a symlink"
+    );
+    assert!(checkout.join("data.json").exists(), "removed through a symlink");
+    let r = e.settings_report();
+    assert_eq!((r.written, r.removed), (0, 0), "{r:?}");
+    assert_eq!(r.skipped.get("symlink").map(|p| p.len()), Some(2), "{r:?}");
+}
+
+#[tokio::test]
+async fn a_push_that_meets_a_newer_revision_is_taken_first_not_forced() {
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/app.json", &json!({"theme": "dark", "font": 1}));
+    env.engine(share()).sync_once().await.unwrap();
+    env.write(".obsidian/app.json", &pretty(&json!({"theme": "light", "font": 1})));
+    // Another device writes between this device's read and its write.
+    let weak = std::sync::Arc::downgrade(&env.mock.state);
+    let theirs = {
+        let chunked = chunk_file(
+            ".obsidian/app.json",
+            pretty(&json!({"theme": "dark", "font": 2})).as_bytes(),
+            &SplitParams::default(),
+        );
+        let pieces: Vec<&str> = chunked.chunks.iter().map(|(_, d)| d.as_str()).collect();
+        let children = env.mock.put_chunks(&pieces);
+        let mut d = hidden_entry(".obsidian/app.json", &children, 1_795_000_000_000, chunked.size, true);
+        d["_rev"] = json!(rev_of(&env.mock, ".obsidian/app.json"));
+        d
+    };
+    let done = std::sync::atomic::AtomicBool::new(false);
+    env.mock.state.lock().unwrap().on_request = Some(std::sync::Arc::new(move |m: &str, p: &str| {
+        if m == "PUT" && p.contains("app.json") && !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if let Some(st) = weak.upgrade() {
+                let _ = st.lock().unwrap().write(theirs.clone());
+            }
+        }
+    }));
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    env.mock.state.lock().unwrap().on_request = None;
+    let r = e.settings_report();
+    assert_eq!(r.pushed, 0, "{r:?}");
+    assert!(r.not_pushed.contains_key("the remote changed; taken first"), "{r:?}");
+    // Theirs stands, without a conflict.
+    let tree = env.mock.state.lock().unwrap().trees[&id(".obsidian/app.json")].clone();
+    assert!(tree.conflicts().is_empty());
+    assert_eq!(
+        content_json(&env.mock, ".obsidian/app.json"),
+        json!({"theme": "dark", "font": 2})
+    );
+    drop(e);
+    // The next sync takes theirs into the change here, and pushes the merge.
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    assert_eq!(
+        content_json(&env.mock, ".obsidian/app.json"),
+        json!({"theme": "light", "font": 2})
+    );
+}
+
 fn no_doc_writes(m: &Mock) -> bool {
     m.writes().iter().all(|(_, p)| p.contains("/_local/"))
 }
