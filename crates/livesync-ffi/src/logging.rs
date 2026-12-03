@@ -125,6 +125,8 @@ pub fn init() {
             .with_ansi(false)
             .with_target(false)
             .with_writer(TeeWriter)
+            // Names from the remote or the file system are escaped in every line.
+            .fmt_fields(livesync_engine::logbridge::EscapedFields)
             .finish();
         if tracing::subscriber::set_global_default(sub).is_ok() {
             // Our own `log` bridge: it passes known-harmless library warnings on at debug.

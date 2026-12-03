@@ -302,6 +302,8 @@ fn init_logging() {
     let sub = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        // Names from the remote or the file system are escaped in every line.
+        .fmt_fields(livesync_engine::logbridge::EscapedFields)
         .finish();
     tracing::subscriber::set_global_default(sub).expect("a tracing subscriber is already set");
     // Our own `log` bridge: it passes known-harmless library warnings on at debug.

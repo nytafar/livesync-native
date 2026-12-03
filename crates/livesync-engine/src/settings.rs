@@ -59,6 +59,10 @@ fn skip_label(why: &str) -> &str {
 /// Why a file is not pushed onto the server's document.
 pub const OPEN_CONFLICTS: &str = "open conflicts on the remote";
 
+/// Why a file here is not pushed: a name no device may write.
+pub const NAME_HAS_CONTROL: &str =
+    "its name has a control character (a newline, an escape, ...): rename it to share it";
+
 /// Why a file missing here is not pushed as a deletion.
 pub const NOT_SEEN_SHARED: &str = "missing here since before it was shared: a local matter, not deleted on the server";
 
@@ -1437,7 +1441,16 @@ impl Engine {
             })
         };
         for path in &paths {
-            let Some(item) = item_of(path) else { continue };
+            let Some(item) = item_of(path) else {
+                // A name with a control character here: never pushed (no
+                // device may write it), and said where it would have been.
+                let item = livesync_model::settings::item_of_refused(path);
+                if item.is_some_and(|i| table.mode_of(&i) == Mode::Share) {
+                    warn!("settings: {path}: its name has a control character; not pushed");
+                    self.settings_not_pushed(path, NAME_HAS_CONTROL);
+                }
+                continue;
+            };
             if never_synced(path).is_some() || table.mode_of(&item) != Mode::Share {
                 continue;
             }

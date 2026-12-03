@@ -1,6 +1,12 @@
 //! `lsync settings`: settings sync (`.obsidian/`) for a vault in `lsync.toml`:
 //! its table of item modes (`[vault.NAME.settings]`) and the state of each
 //! item. Reads the vault folder and the index only; never the server.
+//!
+//! Everything this module prints goes through [`Out`], which escapes every
+//! control character in a line: the paths and names it shows come from the
+//! server and the file system. Printing any other way is refused here (the
+//! lints below).
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use crate::config::{Origin, Selected, Setup};
 use crate::service::{self, Change};
@@ -16,6 +22,62 @@ use livesync_model::settings::{
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
+
+/// What this module prints: lines, each with its control characters
+/// escaped ([`livesync_model::shown::escape_controls`]), so a path or a
+/// name from the server or the file system (a newline in a file name, an
+/// escape sequence) can neither forge a line nor drive the terminal. The
+/// one way out of this module to stdout and stderr.
+#[derive(Default)]
+pub struct Out {
+    text: String,
+}
+
+/// Add a formatted line to an [`Out`].
+macro_rules! say {
+    ($out:expr, $($arg:tt)*) => {
+        $out.line(format_args!($($arg)*))
+    };
+}
+
+impl Out {
+    pub fn line(&mut self, args: std::fmt::Arguments<'_>) {
+        let line = args.to_string();
+        self.text += &livesync_model::shown::escape_controls(&line);
+        self.text.push('\n');
+    }
+
+    /// JSON as it is but for a control character inside a string that
+    /// serde_json leaves raw (DEL and C1), escaped as JSON does.
+    pub fn json(&mut self, v: &impl Serialize) -> Result<()> {
+        for c in serde_json::to_string_pretty(v)?.chars() {
+            if c.is_control() && c != '\n' {
+                self.text += &format!("\\u{:04x}", c as u32);
+            } else {
+                self.text.push(c);
+            }
+        }
+        self.text.push('\n');
+        Ok(())
+    }
+
+    /// Write it to stdout; a reader that went away (`| head`) is not an
+    /// error.
+    pub fn print(self) -> Result<()> {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        match out.write_all(self.text.as_bytes()).and_then(|()| out.flush()) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Write it to stderr.
+    pub fn eprint(self) {
+        use std::io::Write as _;
+        let _ = std::io::stderr().lock().write_all(self.text.as_bytes());
+    }
+}
 
 #[derive(Subcommand)]
 pub enum SettingsCmd {
@@ -198,7 +260,11 @@ fn states(
     let mut files: BTreeMap<Item, usize> = BTreeMap::new();
     let paths: std::collections::BTreeSet<&String> = local.keys().chain(bases.keys()).chain(server.keys()).collect();
     for path in paths {
-        let Some(item) = item_of(path) else { continue };
+        // A name with a control character has no item of its own: shown
+        // under the item its escaped name would be, as never synced.
+        let Some(item) = item_of(path).or_else(|| livesync_model::settings::item_of_refused(path)) else {
+            continue;
+        };
         let here = local.get(path);
         if here.is_some() {
             *files.entry(item.clone()).or_default() += 1;
@@ -384,29 +450,23 @@ fn after_set(ctx: &Setup, name: &str, v: &livesync_host::config::Vault, t: &Sett
                 && item_of(p).is_some_and(|i| t.mode_of(&i) == Mode::Share)
         })
         .collect();
+    let mut out = Out::default();
     if push.is_empty() {
-        println!("the next sync pushes nothing: the share files here match the server's");
-        return Ok(());
+        say!(
+            out,
+            "the next sync pushes nothing: the share files here match the server's"
+        );
+        return out.print();
     }
-    println!(
+    say!(
+        out,
         "the next sync pushes {} file(s) that differ from the server's:",
         push.len()
     );
     for (p, s) in push {
-        println!("  {p}  ({s})");
+        say!(out, "  {p}  ({s})");
     }
-    Ok(())
-}
-
-/// Print `text` to stdout; a reader that went away (`| head`) is not an
-/// error.
-fn print_to_pipe(text: &str) -> Result<()> {
-    use std::io::Write as _;
-    let mut out = std::io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
-        _ => Ok(()),
-    }
+    out.print()
 }
 
 /// How long ago `ms` (since the epoch) was, roughly.
@@ -504,12 +564,13 @@ pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: Se
             set("share", list(&t.share))?;
             let saved = file.save(&ctx.dirs).map_err(|e| anyhow!(e))?;
             let t = saved.vault[&name].settings.clone().unwrap_or_default();
+            let mut out = Out::default();
             for p in &patterns {
                 if let Some(why) = livesync_model::settings::ineffective(&t, mode, p) {
-                    println!("note: {why}");
+                    say!(out, "note: {why}");
                 }
                 if let Some(why) = livesync_model::settings::plugin_data_note(&t, mode, p) {
-                    println!("note: {why}");
+                    say!(out, "note: {why}");
                 }
             }
             let what = if patterns.is_empty() {
@@ -518,18 +579,20 @@ pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: Se
                 patterns.join(", ")
             };
             if new_table {
-                println!(
+                say!(
+                    out,
                     "settings sync is on for vault {name}: .obsidian/ is synced item by item, as the table below says"
                 );
             }
-            println!("{what}: {} ({})", mode.as_str(), mode_meaning(mode));
-            println!("[vault.{name}.settings]");
-            println!("  default  {}", t.default_mode().as_str());
+            say!(out, "{what}: {} ({})", mode.as_str(), mode_meaning(mode));
+            say!(out, "[vault.{name}.settings]");
+            say!(out, "  default  {}", t.default_mode().as_str());
             for (label, l) in [("off", &t.off), ("follow", &t.follow), ("share", &t.share)] {
                 if !l.is_empty() {
-                    println!("  {label:<8} {}", l.join(", "));
+                    say!(out, "  {label:<8} {}", l.join(", "));
                 }
             }
+            out.print()?;
             after_set(ctx, &name, &saved.vault[&name], &t, mode)?;
             service::config_changed(ctx, &Change::Vault(name));
             Ok(0)
@@ -540,7 +603,12 @@ pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: Se
                 bail!("no vault named {name:?} in {}", ctx.config_file.display());
             };
             let Some(t) = &v.settings else {
-                println!("settings sync is off for vault {name} (turn it on with `lsync settings set follow`)");
+                let mut out = Out::default();
+                say!(
+                    out,
+                    "settings sync is off for vault {name} (turn it on with `lsync settings set follow`)"
+                );
+                out.print()?;
                 return Ok(0);
             };
             let index_path = v.state_path(&name, &ctx.dirs).join("index.sqlite");
@@ -555,12 +623,11 @@ pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: Se
             let states = item_states(&folder, ix.as_ref(), t, filters.as_ref(), max_size)?;
             // Written whole, and a reader that stops early (`| head`) ends
             // the listing, not the program.
-            let mut out = String::new();
+            let mut out = Out::default();
             if json {
-                out = serde_json::to_string_pretty(&states)? + "\n";
+                out.json(&states)?;
             } else {
-                use std::fmt::Write as _;
-                let _ = writeln!(
+                say!(
                     out,
                     "settings of vault {name}: {} by default",
                     t.default_mode().as_str()
@@ -569,17 +636,17 @@ pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: Se
                     .as_ref()
                     .and_then(|ix| ix.settings_remote().ok())
                     .and_then(|r| r.iter().map(|r| r.seen_ms).max());
-                let _ = match (&ix, seen) {
-                    (None, _) => writeln!(out, "  (no index yet: nothing taken from the server so far)"),
-                    (Some(_), None) => writeln!(out, "  (the server's settings not listed yet: run a sync)"),
-                    (Some(_), Some(ms)) => writeln!(out, "  (the server's settings as of the last sync, {})", age(ms)),
-                };
+                match (&ix, seen) {
+                    (None, _) => say!(out, "  (no index yet: nothing taken from the server so far)"),
+                    (Some(_), None) => say!(out, "  (the server's settings not listed yet: run a sync)"),
+                    (Some(_), Some(ms)) => say!(out, "  (the server's settings as of the last sync, {})", age(ms)),
+                }
                 let w = states.iter().map(|s| s.item.len()).max().unwrap_or(4).max(4);
                 for s in &states {
-                    let _ = writeln!(out, "  {:<w$}  {:<6}  {}", s.item, s.mode, s.state);
+                    say!(out, "  {:<w$}  {:<6}  {}", s.item, s.mode, s.state);
                 }
             }
-            print_to_pipe(&out)?;
+            out.print()?;
             Ok(0)
         }
     }
@@ -615,7 +682,9 @@ fn publish(
             match crate::command(&mut client, livesync_host::protocol::method::SETTINGS_PREVIEW, p)? {
                 Ok(r) => serde_json::from_value(r.report)?,
                 Err(refusal) => {
-                    eprintln!("settings publish refused: {refusal}");
+                    let mut out = Out::default();
+                    say!(out, "settings publish refused: {refusal}");
+                    out.eprint();
                     return Ok(2);
                 }
             }
@@ -629,50 +698,62 @@ fn publish(
             crate::rt()?.block_on(engine.settings_publish(dry_run))?
         }
     };
+    let mut out = Out::default();
     if json {
-        println!("{}", serde_json::to_string_pretty(&r)?);
+        out.json(&r)?;
+        out.print()?;
         return Ok(0);
     }
     if r.published.iter().any(|(p, what)| p == PLUGIN_LIST && what == "create") {
-        println!(
+        say!(
+            out,
             "note: {PLUGIN_LIST}: {}",
             livesync_engine::settings::PLUGIN_LIST_CREATED
         );
     }
-    print!("{}", publish_text(&r, dry_run));
-    print_details(&r, "  ");
+    publish_text(&mut out, &r, dry_run);
+    details(&mut out, &r, "  ");
+    out.print()?;
     Ok(0)
 }
 
 /// What `publish` says before the details: what it published, or would,
 /// and never that there is nothing to publish while files are held back.
-fn publish_text(r: &livesync_engine::settings::SettingsReport, dry_run: bool) -> String {
+fn publish_text(out: &mut Out, r: &livesync_engine::settings::SettingsReport, dry_run: bool) {
     let waiting = r.waiting();
-    let mut out = String::new();
     if dry_run && !r.published.is_empty() {
-        out += &format!(
-            "would publish {} file(s) from this device to the server:\n",
+        say!(
+            out,
+            "would publish {} file(s) from this device to the server:",
             r.published.len()
         );
         for (p, what) in &r.published {
-            out += &format!("  {what:<8} {p}\n");
+            say!(out, "  {what:<8} {p}");
         }
-        out += "run `lsync settings publish` without --dry-run to write them\n";
+        say!(out, "run `lsync settings publish` without --dry-run to write them");
         if waiting > 0 {
-            out += &format!("{waiting} other file(s) would not be published (below)\n");
+            say!(out, "{waiting} other file(s) would not be published (below)");
         }
-        return out;
+        return;
     }
     let done = if dry_run { 0 } else { r.pushed };
     match (done, waiting, dry_run) {
-        (0, 0, true) => out += "nothing to publish: the server has this device's share files already\n",
-        (0, 0, false) => out += "nothing published: the server has this device's share files already\n",
-        (0, n, true) => out += &format!("nothing would be published now: {n} file(s) held back (below)\n"),
-        (0, n, false) => out += &format!("nothing published: {n} file(s) held back (below)\n"),
-        (d, 0, _) => out += &format!("published {d} file(s) to the server\n"),
-        (d, n, _) => out += &format!("published {d} file(s) to the server; {n} file(s) held back (below)\n"),
+        (0, 0, true) => say!(
+            out,
+            "nothing to publish: the server has this device's share files already"
+        ),
+        (0, 0, false) => say!(
+            out,
+            "nothing published: the server has this device's share files already"
+        ),
+        (0, n, true) => say!(out, "nothing would be published now: {n} file(s) held back (below)"),
+        (0, n, false) => say!(out, "nothing published: {n} file(s) held back (below)"),
+        (d, 0, _) => say!(out, "published {d} file(s) to the server"),
+        (d, n, _) => say!(
+            out,
+            "published {d} file(s) to the server; {n} file(s) held back (below)"
+        ),
     }
-    out
 }
 
 /// Paths, shortened to the first few.
@@ -688,8 +769,10 @@ fn some(paths: &std::collections::BTreeSet<String>) -> String {
 /// The settings part of `pull` and `sync`: one summary line, then what was
 /// kept aside, hidden, ignored (and by what) or not pushed (and why).
 pub fn print_report(r: &livesync_engine::settings::SettingsReport) {
-    println!("  settings         {}", summary(r));
-    print_details(r, "                   ");
+    let mut out = Out::default();
+    say!(out, "  settings         {}", summary(r));
+    details(&mut out, r, "                   ");
+    let _ = out.print();
 }
 
 fn summary(r: &livesync_engine::settings::SettingsReport) -> String {
@@ -718,22 +801,23 @@ fn summary(r: &livesync_engine::settings::SettingsReport) -> String {
     }
 }
 
-fn print_details(r: &livesync_engine::settings::SettingsReport, pad: &str) {
+fn details(out: &mut Out, r: &livesync_engine::settings::SettingsReport, pad: &str) {
     if let Some(why) = &r.stopped {
-        println!("{pad}{why}");
+        say!(out, "{pad}{why}");
     }
     for k in &r.kept {
-        println!("{pad}local version kept aside: {k}");
+        say!(out, "{pad}local version kept aside: {k}");
     }
     if !r.hidden.is_empty() {
-        println!(
+        say!(
+            out,
             "{pad}plugin list hides {} here ({}); the list is read-only on this device",
             r.hidden.len(),
             r.hidden.join(", ")
         );
     }
     for (by, paths) in &r.ignored {
-        println!("{pad}ignored by {by}: {} file(s) ({})", paths.len(), some(paths));
+        say!(out, "{pad}ignored by {by}: {} file(s) ({})", paths.len(), some(paths));
     }
     for (why, paths) in &r.skipped {
         let why = match why.as_str() {
@@ -752,40 +836,51 @@ fn print_details(r: &livesync_engine::settings::SettingsReport, pad: &str) {
             }
             other => other,
         };
-        println!("{pad}not taken ({why}): {} file(s) ({})", paths.len(), some(paths));
+        say!(out, "{pad}not taken ({why}): {} file(s) ({})", paths.len(), some(paths));
     }
     for (why, paths) in &r.not_pushed {
-        println!("{pad}not pushed ({why}): {}", some(paths));
+        say!(out, "{pad}not pushed ({why}): {}", some(paths));
     }
 }
 
 /// The settings lines of `lsync status`.
 pub fn print_status(st: &livesync_engine::settings::SettingsStatus, fmt_ms: impl Fn(Option<i64>) -> String) {
-    println!(
+    let mut out = Out::default();
+    say!(
+        out,
         "settings        last pass {}: {}",
         fmt_ms(st.last_pass_ms),
         summary(&st.last)
     );
-    print_details(&st.last, "                ");
+    details(&mut out, &st.last, "                ");
     if let Some(c) = &st.last_change {
-        println!(
+        say!(
+            out,
             "                last change {}: {}",
             fmt_ms(st.last_change_ms),
             summary(c)
         );
     }
     if st.changed_since_obsidian {
-        println!(
+        say!(
+            out,
             "                settings changed here ({}) after Obsidian last saved its workspace ({}): reopen Obsidian to load them",
             fmt_ms(st.written_ms),
             fmt_ms(st.obsidian_saved_ms)
         );
     }
+    let _ = out.print();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn published(r: &livesync_engine::settings::SettingsReport, dry_run: bool) -> String {
+        let mut out = Out::default();
+        publish_text(&mut out, r, dry_run);
+        out.text
+    }
 
     fn table(off: &[&str], share: &[&str]) -> SettingsTable {
         SettingsTable {
@@ -854,22 +949,22 @@ mod tests {
         assert!(summary(&stopped).starts_with("stopped"));
 
         // Publish, in both runs.
-        assert!(publish_text(&quiet, true).starts_with("nothing to publish"));
-        assert!(publish_text(&quiet, false).starts_with("nothing published: the server has"));
+        assert!(published(&quiet, true).starts_with("nothing to publish"));
+        assert!(published(&quiet, false).starts_with("nothing published: the server has"));
         assert_eq!(
-            publish_text(&held, true),
+            published(&held, true),
             "nothing would be published now: 2 file(s) held back (below)\n"
         );
         assert_eq!(
-            publish_text(&held, false),
+            published(&held, false),
             "nothing published: 2 file(s) held back (below)\n"
         );
         let mut some = held.clone();
         some.published.push((".obsidian/d.json".into(), "replace".into()));
-        assert!(publish_text(&some, true).ends_with("2 other file(s) would not be published (below)\n"));
+        assert!(published(&some, true).ends_with("2 other file(s) would not be published (below)\n"));
         some.pushed = 1;
         assert_eq!(
-            publish_text(&some, false),
+            published(&some, false),
             "published 1 file(s) to the server; 2 file(s) held back (below)\n"
         );
     }

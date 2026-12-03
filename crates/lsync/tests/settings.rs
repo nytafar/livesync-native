@@ -351,3 +351,75 @@ async fn the_plugin_guard_says_its_sentence_once_and_ls_survives_a_closed_pipe()
         assert_eq!(out.status.code(), Some(0), "{args:?}: {err}");
     }
 }
+
+/// No control character but the line ends (and the log's own colours),
+/// and no line that a name forged.
+fn printable(text: &str) -> bool {
+    // Drop the colour codes (ESC [ digits and semicolons m) the logger writes.
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("\x1b[") {
+        plain += &rest[..at];
+        let after = &rest[at + 2..];
+        let n = after
+            .find(|c: char| !c.is_ascii_digit() && c != ';')
+            .unwrap_or(after.len());
+        if after[n..].starts_with('m') {
+            rest = &after[n + 1..];
+        } else {
+            plain += &rest[at..at + 1];
+            rest = &rest[at + 1..];
+        }
+    }
+    plain += rest;
+    let text = plain;
+    !text.chars().any(|c| c.is_control() && c != '\n')
+        && !text.lines().any(|l| l.trim_start().starts_with("settings         99"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_with_control_characters_are_refused_and_never_printed_raw() {
+    let mock = Mock::start().await;
+    for p in [
+        ".obsidian/snippets/x\n  settings         999 pushed\n.css",
+        ".obsidian/snippets/\u{1b}[2Jx.css",
+        ".obsidian/snippets/n\0ul.css",
+    ] {
+        put_hidden(&mock, p, "x\n");
+    }
+    let m = Machine::new();
+    m.import(&mock);
+    m.ok(&["--vault", "notes", "settings", "set", "share"]);
+    m.write(".obsidian/snippets/y\n  settings         998 pushed\n.css", "y\n");
+    m.write(".obsidian/snippets/\u{1b}]0;title\u{7}.css", "t\n");
+    let before = hidden_ids(&mock);
+    for args in [
+        &["--vault", "notes", "sync"][..],
+        &["--vault", "notes", "status"],
+        &["--vault", "notes", "settings", "ls"],
+        &["--vault", "notes", "settings", "ls", "--json"],
+        &["--vault", "notes", "settings", "publish", "--dry-run"],
+        &["--vault", "notes", "settings", "publish", "--dry-run", "--json"],
+    ] {
+        let (code, out, err) = m.code(args);
+        assert_eq!(code, 0, "{args:?}: {out}{err}");
+        assert!(printable(&out) && printable(&err), "{args:?}:\n{out:?}\n{err:?}");
+        if args[2] == "sync" {
+            assert!(
+                out.contains("x\\n  settings         999 pushed\\n.css") && out.contains("\\u{1b}[2Jx.css"),
+                "{args:?}: {out}"
+            );
+            assert!(out.contains("its name has a control character"), "{out}");
+            assert!(err.contains("y\\n  settings         998 pushed\\n.css"), "{err}");
+        }
+    }
+    let ls = m.ok(&["--vault", "notes", "settings", "ls"]);
+    assert!(ls.contains("snippet/\\u{1b}]0;title\\u{7}.css"), "{ls}");
+    // Nothing written here, nothing pushed there.
+    let names: Vec<String> = std::fs::read_dir(m.vault().join(".obsidian/snippets"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(hidden_ids(&mock), before);
+}

@@ -808,6 +808,60 @@ async fn a_document_path_that_leaves_its_place_is_never_taken() {
 }
 
 #[tokio::test]
+async fn a_name_with_a_control_character_is_neither_taken_nor_pushed() {
+    let env = Env::new().await;
+    // A newline that forges output lines, an escape sequence, DEL, C1.
+    let remote = [
+        ".obsidian/snippets/x\n  settings         999 pushed\n.css",
+        ".obsidian/snippets/\u{1b}[2Jx.css",
+        ".obsidian/snippets/a\u{7f}b.css",
+        ".obsidian/snippets/a\u{9b}b.css",
+    ];
+    for p in remote {
+        env.put_hidden(p, b"x\n");
+    }
+    env.put_hidden(".obsidian/snippets/ok.css", b"ok\n");
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    let names = || -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(env.vault().join(".obsidian/snippets"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(), vec!["ok.css".to_string()], "{r:?}");
+    assert_eq!(r.skipped.get("unsafe-path").map(|p| p.len()), Some(4), "{r:?}");
+    drop(e);
+
+    // Such a name here: not pushed, and said so.
+    let ids = || -> Vec<String> {
+        let mut v: Vec<String> = revisions(&env.mock)
+            .into_keys()
+            .filter(|k| k.starts_with("i:"))
+            .collect();
+        v.sort();
+        v
+    };
+    let before = ids();
+    env.write(".obsidian/snippets/y\nz.css", "y\n");
+    env.write(".obsidian/snippets/\u{1b}w.css", "w\n");
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!(
+        r.not_pushed
+            .get(livesync_engine::settings::NAME_HAS_CONTROL)
+            .map(|p| p.len()),
+        Some(2),
+        "{r:?}"
+    );
+    assert_eq!(ids(), before);
+}
+
+#[tokio::test]
 async fn never_synced_names_hold_in_any_case_spelling_and_depth() {
     let env = Env::new().await;
     let never = [

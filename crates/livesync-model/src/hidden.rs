@@ -39,9 +39,11 @@ pub fn vault_path_of(doc_path: &str) -> Option<&str> {
 }
 
 /// Why a vault path is not safe to join under the vault folder, if it is
-/// not: empty or absolute, an empty, `.` or `..` segment, a NUL or a
-/// backslash (a separator on Windows, and never in a path upstream
-/// writes). Dot-names (`.hotreload`, `.github`) are fine.
+/// not: empty or absolute, an empty, `.` or `..` segment, a control
+/// character (Unicode category Cc: C0 with NUL, DEL and C1; a newline in a
+/// name forges lines in every listing and log, an escape sequence drives
+/// the terminal) or a backslash (a separator on Windows, and never in a
+/// path upstream writes). Dot-names (`.hotreload`, `.github`) are fine.
 ///
 /// Every path settings sync takes from a document passes this: anyone who
 /// can write to the database can put any `path` there.
@@ -49,8 +51,8 @@ pub fn unsafe_path(vault_path: &str) -> Option<&'static str> {
     if vault_path.is_empty() {
         return Some("an empty path");
     }
-    if vault_path.contains('\0') {
-        return Some("a NUL character");
+    if vault_path.chars().any(char::is_control) {
+        return Some("a control character");
     }
     if vault_path.contains('\\') {
         return Some("a backslash");
@@ -227,6 +229,12 @@ mod tests {
             ".obsidian/app.json/",
             ".obsidian/a\\..\\..\\b",
             ".obsidian/a\0b",
+            ".obsidian/snippets/x\n  settings         999 pushed\n.css",
+            ".obsidian/snippets/\u{1b}[2Jx.css",
+            ".obsidian/a\tb",
+            ".obsidian/a\u{7f}b",
+            ".obsidian/a\u{85}b",
+            ".obsidian/a\u{9b}b",
             "/.obsidian/app.json",
         ] {
             assert!(unsafe_path(p).is_some() || !p.starts_with(CONFIG_DIR), "{p:?}");

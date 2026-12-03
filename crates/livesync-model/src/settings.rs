@@ -67,7 +67,7 @@ impl std::fmt::Display for Item {
 
 /// The item a vault path under `.obsidian/` belongs to; `None` for any other
 /// path (and for `.obsidian` itself), and for a path that is not safe to
-/// join under the vault ([`unsafe_path`]: `..`, `.`, empty segments, NUL,
+/// join under the vault ([`unsafe_path`]: `..`, `.`, empty segments, control characters,
 /// backslash), so no caller can act on one.
 pub fn item_of(vault_path: &str) -> Option<Item> {
     if !in_config_dir(vault_path) {
@@ -96,6 +96,27 @@ pub fn item_of(vault_path: &str) -> Option<Item> {
         (_, [first, ..]) => item(ItemKind::Other, first),
         (_, []) => None,
     }
+}
+
+/// The item a path under `.obsidian/` would belong to but for a control
+/// character in its name ([`item_of`] gives none: no device may write such
+/// a name), with the name shown escaped
+/// ([`crate::shown::escape_controls`]): for telling the user about the
+/// file, and for the mode its item has here. `None` for any other path.
+pub fn item_of_refused(vault_path: &str) -> Option<Item> {
+    if !vault_path.chars().any(char::is_control) {
+        return None;
+    }
+    let stand_in: String = vault_path
+        .chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect();
+    let mut item = item_of(&stand_in)?;
+    // The name is a segment of the path, the same in both but for the
+    // stand-ins.
+    let i = stand_in.split('/').position(|s| s == item.name)?;
+    item.name = crate::shown::escape_controls(vault_path.split('/').nth(i)?).into_owned();
+    Some(item)
 }
 
 /// The key settings sync compares names by: compatibility-decomposed,
@@ -135,7 +156,7 @@ pub const PLUGIN_LIST: &str = ".obsidian/community-plugins.json";
 /// Symlinks are the engine's to find (a local property, not the path's).
 pub fn never_synced(vault_path: &str) -> Option<&'static str> {
     if unsafe_path(vault_path).is_some() {
-        return Some("an unsafe path (an empty, . or .. segment, a NUL or a backslash)");
+        return Some("an unsafe path (an empty, . or .. segment, a control character or a backslash)");
     }
     // At any depth, compared by `name_key`: a folder moved or nested inside
     // `.obsidian/` (`obsidian.away/plugins/obsidian-livesync/`) still holds
@@ -592,6 +613,22 @@ mod tests {
         );
         assert_eq!(plugin_data_note(&t(&[]), Mode::Follow, "plugin/git"), None);
         assert_eq!(plugin_data_note(&t(&["theme/x"]), Mode::Off, "theme/x"), None);
+    }
+
+    #[test]
+    fn a_refused_name_still_tells_its_item() {
+        assert_eq!(item_of(".obsidian/snippets/a\nb.css"), None);
+        assert_eq!(it2(item_of_refused(".obsidian/snippets/a\nb.css")), "snippet/a\\nb.css");
+        assert_eq!(
+            it2(item_of_refused(".obsidian/plugins/x\u{1b}y/main.js")),
+            "plugin/x\\u{1b}y"
+        );
+        assert_eq!(item_of_refused(".obsidian/snippets/ok.css"), None);
+        assert_eq!(item_of_refused(".trash/a\nb"), None);
+    }
+
+    fn it2(i: Option<Item>) -> String {
+        i.map(|i| i.to_string()).unwrap_or_default()
     }
 
     #[test]
