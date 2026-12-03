@@ -338,25 +338,37 @@ pub fn project_plugin_list(remote: &[u8], hide: impl Fn(&str) -> bool) -> Option
     Some(Projection { bytes, hidden })
 }
 
-/// Whether this device may push its `community-plugins.json` (`Ok`), or why
-/// the file is read-only here. Pushed only when the projection of the
-/// current remote list (`None`: the remote has none) hides nothing, so the
+/// Whether this device may push its `community-plugins.json` over the
+/// server's live list `remote` (`Ok`), or why the file is read-only here.
+/// Pushed only when the projection of the remote list hides nothing, so the
 /// local list is the whole truth and no entry can be dropped elsewhere; and
 /// only a list of plugin IDs that names nothing hidden here (LiveSync, or a
-/// plugin `off` on this device), whatever the local file holds.
+/// plugin `off` on this device), whatever the local file holds. `None` (the
+/// server has no list, or deleted it): never, since a sync never creates
+/// the list (see [`plugin_list_creatable`]).
 pub fn plugin_list_pushable(remote: Option<&[u8]>, local: &[u8], hide: impl Fn(&str) -> bool) -> Result<(), String> {
     let hides = |id: &str| name_key(id) == LIVESYNC_PLUGIN_ID || hide(id);
-    if let Some(r) = remote {
-        let p = project_plugin_list(r, hides).ok_or("the remote list is not a list of plugin IDs")?;
-        if !p.hidden.is_empty() {
-            return Err(format!(
-                "read-only here: the list hides {} plugin{} ({})",
-                p.hidden.len(),
-                if p.hidden.len() == 1 { "" } else { "s" },
-                p.hidden.join(", ")
-            ));
-        }
+    let Some(r) = remote else {
+        return Err("the server has no plugin list: a sync never creates one".into());
+    };
+    let p = project_plugin_list(r, hides).ok_or("the remote list is not a list of plugin IDs")?;
+    if !p.hidden.is_empty() {
+        return Err(format!(
+            "read-only here: the list hides {} plugin{} ({})",
+            p.hidden.len(),
+            if p.hidden.len() == 1 { "" } else { "s" },
+            p.hidden.join(", ")
+        ));
     }
+    plugin_list_creatable(local, hide)
+}
+
+/// Whether `lsync settings publish` may create `community-plugins.json`
+/// from this device's list: a list of plugin IDs that names nothing hidden
+/// here. Only `publish` creates the list, and it says what that means for
+/// plugin devices.
+pub fn plugin_list_creatable(local: &[u8], hide: impl Fn(&str) -> bool) -> Result<(), String> {
+    let hides = |id: &str| name_key(id) == LIVESYNC_PLUGIN_ID || hide(id);
     let l = project_plugin_list(local, hides).ok_or("the local list is not a list of plugin IDs")?;
     if !l.hidden.is_empty() {
         return Err(format!("read-only here: the local list names {}", l.hidden.join(", ")));
@@ -552,7 +564,7 @@ mod tests {
         assert_eq!(t.mode_of(&item("plugin/gitx")), Mode::Follow);
         let p = project_plugin_list(br#"["Obsidian-LiveSync","dataview"]"#, |_| false).unwrap();
         assert_eq!(p.hidden, vec!["Obsidian-LiveSync"]);
-        assert!(plugin_list_pushable(None, br#"["OBSIDIAN-LIVESYNC"]"#, |_| false).is_err());
+        assert!(plugin_list_creatable(br#"["OBSIDIAN-LIVESYNC"]"#, |_| false).is_err());
         let h = vec!["git".to_string()];
         assert_eq!(
             without_hidden(br#"["Git","a"]"#, &h, false).unwrap(),
@@ -712,16 +724,20 @@ mod tests {
         let off = |id: &str| id == "git";
         let ok = br#"["dataview","calendar"]"#;
         assert_eq!(plugin_list_pushable(Some(br#"["dataview"]"#), ok, off), Ok(()));
-        assert_eq!(plugin_list_pushable(None, ok, off), Ok(()));
+        // No list on the server: never created by a sync, only by publish.
+        assert!(plugin_list_pushable(None, ok, off).is_err());
+        assert_eq!(plugin_list_creatable(ok, off), Ok(()));
+        assert!(plugin_list_creatable(br#"["obsidian-livesync"]"#, off).is_err());
         // The remote names a plugin hidden here: read-only, whatever is local.
         for remote in [&br#"["dataview","git"]"#[..], br#"["obsidian-livesync"]"#] {
             let e = plugin_list_pushable(Some(remote), ok, off).unwrap_err();
             assert!(e.contains("hides 1 plugin "), "{e}");
         }
         // The local list names what is hidden here.
-        assert!(plugin_list_pushable(None, br#"["git"]"#, off).is_err());
-        assert!(plugin_list_pushable(None, br#"["obsidian-livesync"]"#, off).is_err());
-        assert!(plugin_list_pushable(None, b"{}", off).is_err());
+        let live = &br#"["dataview"]"#[..];
+        assert!(plugin_list_pushable(Some(live), br#"["git"]"#, off).is_err());
+        assert!(plugin_list_pushable(Some(live), br#"["obsidian-livesync"]"#, off).is_err());
+        assert!(plugin_list_pushable(Some(live), b"{}", off).is_err());
         assert!(plugin_list_pushable(Some(b"{}"), ok, off).is_err());
     }
 }

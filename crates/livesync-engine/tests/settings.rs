@@ -1079,6 +1079,55 @@ async fn a_list_whose_projection_hides_a_plugin_is_never_pushed() {
 }
 
 #[tokio::test]
+async fn a_sync_never_creates_or_revives_the_plugin_list() {
+    // None on the server: not created.
+    let env = Env::new().await;
+    env.write(".obsidian/community-plugins.json", &pretty(&json!(["dataview"])));
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert!(
+        r.not_pushed
+            .contains_key(livesync_engine::settings::NOT_CREATED_BY_SYNC),
+        "{r:?}"
+    );
+    assert!(env.mock.doc(&id(".obsidian/community-plugins.json")).is_none());
+    drop(e);
+    // Only publish creates it, and its dry run says so first.
+    let r = env.engine(share()).settings_publish(true).await.unwrap();
+    assert_eq!(
+        r.published,
+        vec![(".obsidian/community-plugins.json".to_string(), "create".to_string())]
+    );
+    assert!(env.mock.doc(&id(".obsidian/community-plugins.json")).is_none());
+    let r = env.engine(share()).settings_publish(false).await.unwrap();
+    assert_eq!(r.pushed, 1, "{r:?}");
+    assert_eq!(
+        content_json(&env.mock, ".obsidian/community-plugins.json"),
+        json!(["dataview"])
+    );
+
+    // Deleted on the server, then edited here: not revived by a sync.
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/community-plugins.json", &json!(["dataview"]));
+    env.engine(share()).sync_once().await.unwrap();
+    env.delete_hidden(".obsidian/community-plugins.json");
+    env.engine(share()).sync_once().await.unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    env.write(
+        ".obsidian/community-plugins.json",
+        &pretty(&json!(["dataview", "tasks"])),
+    );
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    assert_eq!(e.settings_report().pushed, 0, "{:?}", e.settings_report());
+    assert_eq!(
+        env.mock.doc(&id(".obsidian/community-plugins.json")).unwrap()["deleted"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn pull_only_never_pushes_settings() {
     let env = Env::new().await;
     env.put_hidden_json(".obsidian/app.json", &json!({"a": 1}));

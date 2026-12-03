@@ -468,6 +468,12 @@ fn publish(
         println!("{}", serde_json::to_string_pretty(&r)?);
         return Ok(0);
     }
+    if r.published.iter().any(|(p, what)| p == PLUGIN_LIST && what == "create") {
+        println!(
+            "note: {PLUGIN_LIST}: {}",
+            livesync_engine::settings::PLUGIN_LIST_CREATED
+        );
+    }
     if dry_run {
         if r.published.is_empty() {
             println!("nothing to publish: the server has this device's share files already");

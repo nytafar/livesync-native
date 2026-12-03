@@ -32,7 +32,7 @@ use livesync_model::hidden::{
 use livesync_model::settings::{
     item_of, never_synced, plugin_list_pushable, project_plugin_list, Item, ItemKind, Mode, SettingsTable,
 };
-use livesync_model::settings::{without_hidden, LIVESYNC_PLUGIN_ID, PLUGIN_LIST};
+use livesync_model::settings::{plugin_list_creatable, without_hidden, LIVESYNC_PLUGIN_ID, PLUGIN_LIST};
 use livesync_model::FileDoc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,6 +40,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use tracing::{debug, info, warn};
+
+/// Why a sync does not push `community-plugins.json` when the server has
+/// none (or deleted it).
+pub const NOT_CREATED_BY_SYNC: &str =
+    "the server has no plugin list: a sync never creates one (lsync settings publish does, and says what that means)";
+
+/// What creating `community-plugins.json` on the server means, said by
+/// `publish` (its dry run too).
+pub const PLUGIN_LIST_CREATED: &str = "the server has no plugin list, so publishing creates it from this device's. A plugin device with Hidden File Sync applies this list as it is, at once; it does not name obsidian-livesync and does not enable LiveSync, so LiveSync is switched off on such a device until it is enabled there again";
 
 /// Where the copies of replaced local versions go, in the state folder.
 pub const KEPT_DIR: &str = "settings-kept";
@@ -1265,15 +1274,21 @@ impl Engine {
             plans = kept;
         }
 
-        // The plugin list: pushed only when the projection hides nothing,
-        // and never deleted remotely.
+        // The plugin list: pushed only over a live list whose projection
+        // hides nothing, never deleted remotely, and never created (or
+        // revived after a deletion) by a sync: a plugin device with Hidden
+        // File Sync applies it as it is, and an lsync device's list never
+        // names LiveSync. Only `publish` creates it, and says what that means.
         let hides = projection_hides(table);
         plans.retain(|p| {
             if p.path != PLUGIN_LIST {
                 return true;
             }
+            let live = p.doc.as_ref().is_some_and(|d| !d.deleted);
             let verdict = match (&p.action, &p.local) {
-                (Give::Push, Some((l, _))) => plugin_list_pushable(p.remote_raw.as_deref(), l, &hides),
+                (Give::Push, Some((l, _))) if live => plugin_list_pushable(p.remote_raw.as_deref(), l, &hides),
+                (Give::Push, Some((l, _))) if publish => plugin_list_creatable(l, &hides),
+                (Give::Push, Some(_)) => Err(NOT_CREATED_BY_SYNC.to_string()),
                 _ => Err("the plugin list is never deleted remotely".to_string()),
             };
             match verdict {
@@ -1309,14 +1324,14 @@ impl Engine {
         }
 
         for p in plans {
-            retry |= self.settings_push_one(p, dry_run).await?;
+            retry |= self.settings_push_one(p, publish, dry_run).await?;
         }
         Ok(retry)
     }
 
     /// Push one planned file: against the revision read, never onto open
     /// conflicts. `Ok(true)`: to be tried again.
-    async fn settings_push_one(&self, p: Plan, dry_run: bool) -> Result<bool> {
+    async fn settings_push_one(&self, p: Plan, publish: bool, dry_run: bool) -> Result<bool> {
         let ci = self.ids_case_insensitive();
         let id = match &p.doc {
             Some(d) => d.id.clone(),
@@ -1352,12 +1367,15 @@ impl Engine {
             self.settings_not_pushed(&p.path, "open conflicts on the remote");
             return Ok(false);
         }
+        let what = match (&p.action, &current) {
+            (Give::Delete, _) => "delete",
+            (_, Some(v)) if !v.get("deleted").and_then(Value::as_bool).unwrap_or(false) => "replace",
+            _ => "create",
+        };
+        if publish && p.path == PLUGIN_LIST && what == "create" {
+            warn!("settings: {PLUGIN_LIST}: {PLUGIN_LIST_CREATED}");
+        }
         if dry_run {
-            let what = match (&p.action, &current) {
-                (Give::Delete, _) => "delete",
-                (_, Some(v)) if !v.get("deleted").and_then(Value::as_bool).unwrap_or(false) => "replace",
-                _ => "create",
-            };
             self.settings_count(|r| r.published.push((p.path.clone(), what.to_string())));
             return Ok(false);
         }
@@ -1414,6 +1432,9 @@ impl Engine {
                     seen_ms: now,
                 };
                 self.with_index(|ix| ix.set_settings_base(&b))?;
+                if publish {
+                    self.settings_count(|r| r.published.push((p.path.clone(), what.to_string())));
+                }
                 if pushed.is_some() {
                     info!("settings: {}: pushed ({rev})", p.path);
                     self.settings_count(|r| r.pushed += 1);

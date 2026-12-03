@@ -159,6 +159,36 @@ async fn settings_sync_through_the_cli() {
     assert!(out.contains("published 1 file(s)"), "{out}");
     assert_eq!(remote_json(&mock, ".obsidian/app.json"), json!({"theme": "light"}));
 
+    // The server has no plugin list: a sync never creates it, publish does
+    // and says what that means for plugin devices.
+    m.write(".obsidian/community-plugins.json", "[\n  \"dataview\"\n]");
+    m.ok(&[
+        "--vault",
+        "notes",
+        "settings",
+        "set",
+        "share",
+        "config/community-plugins.json",
+    ]);
+    let out = m.ok(&["--vault", "notes", "sync"]);
+    assert!(out.contains("a sync never creates one"), "{out}");
+    assert!(!hidden_ids(&mock).iter().any(|id| id.contains("community-plugins")));
+    for args in [
+        &["--vault", "notes", "settings", "publish", "--dry-run"][..],
+        &["--vault", "notes", "settings", "publish"],
+    ] {
+        let out = m.ok(args);
+        assert!(
+            out.contains("A plugin device with Hidden File Sync applies this list as it is")
+                && out.contains("does not enable LiveSync"),
+            "{out}"
+        );
+    }
+    assert_eq!(
+        remote_json(&mock, ".obsidian/community-plugins.json"),
+        json!(["dataview"])
+    );
+
     // An item off here is still listed, from what the server had.
     put_hidden(&mock, ".obsidian/themes/T/theme.css", "t {}\n");
     let out = m.ok(&["--vault", "notes", "settings", "set", "off", "theme/*"]);
