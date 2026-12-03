@@ -67,6 +67,10 @@ pub mod method {
     /// Answer once a vault is idle, or a revision of a file is in the local
     /// file (`WaitParams`, result `WaitResult`).
     pub const WAIT: &str = "wait";
+    /// What `lsync settings publish` would replace on the server, for a
+    /// vault the service runs (`CommandParams`; the report is a
+    /// `livesync_engine::settings::SettingsReport`). Writes nothing.
+    pub const SETTINGS_PREVIEW: &str = "settings-publish-dry-run";
 
     pub const ALL: &[&str] = &[
         HELLO,
@@ -83,6 +87,7 @@ pub mod method {
         ALLOW_DELETES,
         FLUSH,
         WAIT,
+        SETTINGS_PREVIEW,
     ];
 }
 
@@ -333,7 +338,8 @@ pub struct VaultParam {
     pub vault: Option<String>,
 }
 
-/// The parameters of `sync`, `pull`, `fetch` and `connect`.
+/// The parameters of `sync`, `pull`, `fetch`, `connect` and
+/// `settings-publish-dry-run`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CommandParams {
     pub vault: String,

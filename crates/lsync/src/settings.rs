@@ -599,14 +599,36 @@ fn publish(
     if !dry_run {
         crate::two_way_allowed(sel, "settings publish")?;
     }
-    if let Some((client, vault, _)) = crate::routed(sel, cfg, &ctx.dirs, "settings publish")? {
-        bail!(
-            "vault {vault} is run by the lsync service (socket {}); publish needs the vault to itself, so stop the service, or disable the vault (`lsync vault disable {vault}`), first",
+    let what = if dry_run {
+        "settings publish --dry-run"
+    } else {
+        "settings publish"
+    };
+    let r = match crate::routed(sel, cfg, &ctx.dirs, what)? {
+        // The dry run writes nothing: the service runs it on its vault.
+        Some((mut client, vault, fingerprint)) if dry_run => {
+            let p = serde_json::json!({
+                "vault": vault,
+                "fingerprint": fingerprint,
+                "allow_plugin": sel.tuning.allow_plugin,
+            });
+            match crate::command(&mut client, livesync_host::protocol::method::SETTINGS_PREVIEW, p)? {
+                Ok(r) => serde_json::from_value(r.report)?,
+                Err(refusal) => {
+                    eprintln!("settings publish refused: {refusal}");
+                    return Ok(2);
+                }
+            }
+        }
+        Some((client, vault, _)) => bail!(
+            "vault {vault} is run by the lsync service (socket {}); publish needs the vault to itself, so stop the service, or disable the vault (`lsync vault disable {vault}`), first (`lsync settings publish --dry-run` runs beside it)",
             client.path().display()
-        );
-    }
-    let engine = crate::engine_for(sel, cfg, &ctx.dirs, &crate::PushOpts::default())?;
-    let r = crate::rt()?.block_on(engine.settings_publish(dry_run))?;
+        ),
+        None => {
+            let engine = crate::engine_for(sel, cfg, &ctx.dirs, &crate::PushOpts::default())?;
+            crate::rt()?.block_on(engine.settings_publish(dry_run))?
+        }
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
         return Ok(0);

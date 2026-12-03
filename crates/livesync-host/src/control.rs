@@ -738,6 +738,7 @@ async fn handle(svc: &Arc<Service>, req: Request) -> Result<Value, CtlError> {
         method::PULL => Ok(to_value(&cmd(Command::Pull).await?)),
         method::FETCH => Ok(to_value(&cmd(Command::Fetch).await?)),
         method::CONNECT => Ok(to_value(&cmd(Command::Connect).await?)),
+        method::SETTINGS_PREVIEW => Ok(to_value(&cmd(Command::SettingsPreview).await?)),
         method::FLUSH => {
             let p: FlushParams = params(&req.params)?;
             if p.vault.is_empty() {

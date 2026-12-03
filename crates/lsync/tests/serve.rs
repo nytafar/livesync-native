@@ -1031,3 +1031,59 @@ fn serve_tells_a_notify_unit_ready_reloading_watchdog_and_stopping() {
     let stopping = manager.until("STOPPING=1");
     assert!(stopping.last().unwrap().starts_with("STOPPING=1"));
 }
+
+/// A hidden file on the mock, as the plugin stores it.
+fn put_hidden(mock: &Mock, path: &str, text: &str) {
+    use livesync_model::splitter::{chunk_file, SplitParams};
+    let c = chunk_file(
+        path,
+        text.as_bytes(),
+        &SplitParams::from_tweaks(common::preferred().as_object().unwrap()),
+    );
+    let pieces: Vec<&str> = c.chunks.iter().map(|(_, d)| d.as_str()).collect();
+    let children = mock.put_chunks(&pieces);
+    mock.put(livesync_model::hidden::hidden_entry(
+        path,
+        &children,
+        1_790_000_000_000,
+        c.size,
+        true,
+    ));
+}
+
+#[test]
+fn settings_sync_runs_in_the_service_and_publish_previews_beside_it() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    put_hidden(&mock, ".obsidian/app.json", r#"{"theme":"dark"}"#);
+    let m = Machine::with_vault(&mock);
+    let cfg = m.root.join("config/lsync/lsync.toml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str("\n[vault.notes.settings]\nmode = \"share\"\n");
+    std::fs::write(&cfg, text).unwrap();
+    std::fs::create_dir_all(m.folder("notes")).unwrap();
+
+    let svc = m.spawn(&["serve"], "serve.log");
+    // Taken by the service's engine.
+    wait_until("app.json taken in the service", || {
+        std::fs::read_to_string(m.folder("notes/.obsidian/app.json"))
+            .ok()
+            .as_deref()
+            == Some(r#"{"theme":"dark"}"#)
+    });
+    // A change here is pushed by it.
+    std::fs::write(m.folder("notes/.obsidian/app.json"), r#"{"theme":"light"}"#).unwrap();
+    let id = livesync_model::hidden::hidden_doc_id(".obsidian/app.json", true);
+    wait_until("app.json pushed by the service", || {
+        mock.content(&id).as_deref() == Some(br#"{"theme":"light"}"#.as_slice())
+    });
+    // The publish preview runs beside the service (in it), the real publish
+    // needs the vault to itself.
+    let out = m.ok(&["--vault", "notes", "settings", "publish", "--dry-run"]);
+    assert!(out.contains("nothing to publish"), "{out}");
+    let v = m.json(&["--vault", "notes", "settings", "publish", "--dry-run", "--json"]);
+    assert!(v["published"].as_array().is_some_and(|p| p.is_empty()), "{v}");
+    let e = m.fails(&["--vault", "notes", "settings", "publish"]);
+    assert!(e.contains("--dry-run` runs beside it"), "{e}");
+    assert_eq!(svc.stop(), Some(0));
+}

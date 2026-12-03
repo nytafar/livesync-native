@@ -239,6 +239,7 @@ pub fn route(r: &Resolved, what: &str, settings: bool) -> Result<Route> {
         "flush" => Some(method::FLUSH),
         "wait" => Some(method::WAIT),
         "allow-deletes" => Some(method::ALLOW_DELETES),
+        "settings publish --dry-run" => Some(method::SETTINGS_PREVIEW),
         _ => None,
     };
     // The method only matters when the service holds the vault: a service

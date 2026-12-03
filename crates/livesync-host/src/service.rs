@@ -188,6 +188,8 @@ pub enum Command {
     Pull,
     Fetch,
     Connect,
+    /// `settings publish --dry-run`: writes nothing.
+    SettingsPreview,
 }
 
 impl Command {
@@ -197,6 +199,7 @@ impl Command {
             Command::Pull => "pull",
             Command::Fetch => "fetch",
             Command::Connect => "connect",
+            Command::SettingsPreview => "settings publish --dry-run",
         }
     }
 
@@ -1238,6 +1241,7 @@ impl Service {
                 .connect_gate(adopt_tweaks)
                 .await
                 .map(|r| serde_json::to_value(&r)),
+            Command::SettingsPreview => engine.settings_publish(true).await.map(|r| serde_json::to_value(&r)),
         };
         let wall = t0.elapsed();
         drop(engine);
