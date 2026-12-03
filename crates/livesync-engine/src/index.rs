@@ -676,6 +676,24 @@ impl Index {
         })
     }
 
+    /// Whether settings sync has a base for any path.
+    pub fn has_settings_bases(&self) -> rusqlite::Result<bool> {
+        self.conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM settings_base)", [], |r| r.get(0))
+    }
+
+    /// Forget everything settings sync recorded (its bases, the server's
+    /// listing, its last pass): settings sync was turned off, and starts over
+    /// when it is turned on again.
+    pub fn clear_settings(&self) -> rusqlite::Result<()> {
+        self.atomically(|ix| {
+            ix.conn.execute_batch(
+                "DELETE FROM settings_base; DELETE FROM settings_remote;
+                 DELETE FROM meta WHERE key IN ('settings_last_pass', 'settings_written_ms');",
+            )
+        })
+    }
+
     pub fn settings_bases(&self) -> rusqlite::Result<Vec<SettingsBase>> {
         let mut st = self
             .conn

@@ -920,6 +920,35 @@ async fn a_file_restored_after_this_devices_own_deletion_is_pushed_again() {
     assert_eq!(e.settings_report().pushed, 0, "{:?}", e.settings_report());
 }
 
+#[tokio::test]
+async fn a_missing_settings_folder_stops_the_pass() {
+    let env = Env::new().await;
+    env.put_hidden(".obsidian/snippets/a.css", b"a {}\n");
+    env.put_hidden_json(".obsidian/app.json", &json!({"theme": "dark"}));
+    env.engine(share()).sync_once().await.unwrap();
+    std::fs::remove_dir_all(env.vault().join(".obsidian")).unwrap();
+    // A change on the server meanwhile is not taken either.
+    env.put_hidden_json(".obsidian/app.json", &json!({"theme": "light"}));
+    env.mock.clear_requests();
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!(
+        r.stopped.as_deref(),
+        Some(livesync_engine::settings::CONFIG_DIR_MISSING)
+    );
+    assert_eq!((r.written, r.pushed, r.deleted), (0, 0, 0), "{r:?}");
+    assert!(!env.vault().join(".obsidian").exists());
+    assert!(no_doc_writes(&env.mock), "{:?}", env.mock.writes());
+    drop(e);
+    // Back: synced as before.
+    std::fs::create_dir(env.vault().join(".obsidian")).unwrap();
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    assert_eq!(e.settings_report().stopped, None);
+    assert_eq!(env.json(".obsidian/app.json"), json!({"theme": "light"}));
+}
+
 fn no_doc_writes(m: &Mock) -> bool {
     m.writes().iter().all(|(_, p)| p.contains("/_local/"))
 }

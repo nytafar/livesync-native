@@ -788,6 +788,18 @@ pub fn vault(ctx: &Setup, cmd: VaultCmd, given: &Given) -> Result<u8> {
             }
             let cfg = file.save(&ctx.dirs).map_err(|e| anyhow!(e))?;
             let new = &cfg.vault[&name];
+            // Settings sync off: its bases and the server's listing go, so
+            // turning it on again starts over (nothing taken counts as
+            // shared, nothing missing here as a deletion).
+            if unset.iter().any(|k| k == "settings") && old.settings.is_some() {
+                let index = old.state_path(&name, &ctx.dirs).join("index.sqlite");
+                if index.exists() {
+                    livesync_engine::Index::open(&index)
+                        .and_then(|ix| ix.clear_settings())
+                        .map_err(|e| anyhow!("clearing settings sync's records in {}: {e}", index.display()))?;
+                    println!("settings sync is off for vault {name}; its records in the index are cleared");
+                }
+            }
             if new.state_path(&name, &ctx.dirs) == old.state_path(&name, &ctx.dirs)
                 && (new.folder_path(&ctx.dirs) != old.folder_path(&ctx.dirs)
                     || new.database != old.database

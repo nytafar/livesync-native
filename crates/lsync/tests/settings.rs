@@ -226,3 +226,37 @@ async fn settings_sync_through_the_cli() {
     assert_ne!(code, 0);
     assert!(err.contains("pull-only"), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_settings_folder_stops_settings_sync_until_it_starts_over() {
+    let mock = Mock::start().await;
+    put_hidden(&mock, ".obsidian/app.json", r#"{"theme":"dark"}"#);
+    put_hidden(&mock, ".obsidian/snippets/wide.css", "wide {}\n");
+    let m = Machine::new();
+    m.import(&mock);
+    m.ok(&["--vault", "notes", "settings", "set", "share"]);
+    m.ok(&["--vault", "notes", "sync"]);
+    assert!(m.read(".obsidian/app.json").is_some());
+
+    // The folder goes (the plugin's data.json with it): nothing is done.
+    std::fs::remove_dir_all(m.vault().join(".obsidian")).unwrap();
+    let out = m.ok(&["--vault", "notes", "sync"]);
+    assert!(out.contains("settings         stopped"), "{out}");
+    assert!(
+        out.contains("Put .obsidian/ back, or start settings sync over"),
+        "{out}"
+    );
+    assert!(!m.vault().join(".obsidian").exists());
+    let gone = mock.doc(&hidden_doc_id(".obsidian/app.json", true)).unwrap();
+    assert!(gone.get("deleted").is_none(), "{gone}");
+
+    // Starting over: the records go with the table, and a sync takes it all.
+    let out = m.ok(&["vault", "edit", "notes", "--unset", "settings"]);
+    assert!(out.contains("its records in the index are cleared"), "{out}");
+    m.ok(&["--vault", "notes", "settings", "set", "follow"]);
+    let ls = m.ok(&["--vault", "notes", "settings", "ls"]);
+    assert!(ls.contains("the server's settings not listed yet"), "{ls}");
+    m.ok(&["--vault", "notes", "sync"]);
+    assert_eq!(m.read(".obsidian/app.json").as_deref(), Some(r#"{"theme":"dark"}"#));
+    assert_eq!(m.read(".obsidian/snippets/wide.css").as_deref(), Some("wide {}\n"));
+}

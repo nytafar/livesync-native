@@ -526,6 +526,9 @@ pub fn print_report(r: &livesync_engine::settings::SettingsReport) {
 }
 
 fn summary(r: &livesync_engine::settings::SettingsReport) -> String {
+    if r.stopped.is_some() {
+        return "stopped: nothing done (see below)".into();
+    }
     let mut parts = Vec::new();
     let taken = r.written.saturating_sub(r.merged);
     for (n, what) in [
@@ -548,6 +551,9 @@ fn summary(r: &livesync_engine::settings::SettingsReport) -> String {
 }
 
 fn print_details(r: &livesync_engine::settings::SettingsReport, pad: &str) {
+    if let Some(why) = &r.stopped {
+        println!("{pad}{why}");
+    }
     for k in &r.kept {
         println!("{pad}local version kept aside: {k}");
     }

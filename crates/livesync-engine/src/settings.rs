@@ -41,6 +41,9 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use tracing::{debug, info, warn};
 
+/// Why a pass does nothing while `.obsidian/` is missing here.
+pub const CONFIG_DIR_MISSING: &str = ".obsidian/ is missing here, and this device has taken settings before: nothing is taken, removed or pushed. Put .obsidian/ back, or start settings sync over (lsync vault edit VAULT --unset settings, then lsync settings set follow or share)";
+
 /// Why a sync does not push `community-plugins.json` when the server has
 /// none (or deleted it).
 pub const NOT_CREATED_BY_SYNC: &str =
@@ -92,12 +95,16 @@ pub struct SettingsReport {
     /// Files to try again at the next pass (a local edit raced the write,
     /// a chunk was missing, an I/O error).
     pub retry: u64,
+    /// Why a pass did nothing at all (`.obsidian/` missing here), and what
+    /// to do.
+    pub stopped: Option<String>,
 }
 
 impl SettingsReport {
     /// Anything to tell beyond "nothing to do".
     pub fn is_quiet(&self) -> bool {
         self.written + self.removed + self.pushed + self.deleted + self.retry == 0
+            && self.stopped.is_none()
             && self.kept.is_empty()
             && self.hidden.is_empty()
             && self.ignored.is_empty()
@@ -167,6 +174,9 @@ pub(crate) fn settings_status(ix: &crate::index::Index, vault: &Path) -> rusqlit
 /// One line for a pass or a session: what changed, and what was left alone and why.
 pub fn describe(r: &SettingsReport) -> String {
     let mut parts = Vec::new();
+    if let Some(why) = &r.stopped {
+        parts.push(format!("stopped: {why}"));
+    }
     let mut n = |count: u64, what: &str| {
         if count > 0 {
             parts.push(format!("{count} {what}"));
@@ -548,6 +558,16 @@ impl Engine {
     }
 
     async fn settings_pass_inner(&self, table: &SettingsTable, giving: Giving) -> Result<bool> {
+        // `.obsidian/` gone while this device has taken settings: whatever
+        // follows (taking it all back, deletions) would act on an accident.
+        // Nothing is done until the folder is back or settings sync starts
+        // over.
+        let root = Path::new(&self.inner.vault_canon).to_path_buf();
+        if !root.join(CONFIG_DIR).is_dir() && self.with_index(|ix| ix.has_settings_bases())? {
+            warn!("settings: {CONFIG_DIR_MISSING}");
+            self.settings_count(|r| r.stopped = Some(CONFIG_DIR_MISSING.to_string()));
+            return Ok(false);
+        }
         let mut remote = self.list_hidden().await?;
         // What the server has, for `lsync settings ls`.
         let now = vaultfs::now_ms();
@@ -564,7 +584,6 @@ impl Engine {
             })
             .collect();
         self.with_index(|ix| ix.set_settings_remote(&seen))?;
-        let root = Path::new(&self.inner.vault_canon).to_path_buf();
         let filters = self.filters();
         filters.refresh();
         // The bases at the start of the pass: what a mass change is measured
