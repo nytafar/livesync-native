@@ -376,6 +376,33 @@ pub fn plugin_list_creatable(local: &[u8], hide: impl Fn(&str) -> bool) -> Resul
     Ok(())
 }
 
+/// After `settings set off plugin/<id>`: a note when the plugin's data
+/// (`plugin-data/<id>`, its `data.json`) is a separate item that is not off
+/// in `table` (the table as saved), so it still syncs.
+pub fn plugin_data_note(table: &SettingsTable, mode: Mode, pattern: &str) -> Option<String> {
+    let (kind, name) = pattern.split_once('/')?;
+    if mode != Mode::Off || ItemKind::parse(kind)? != ItemKind::Plugin {
+        return None;
+    }
+    let data = format!("{}/{name}", ItemKind::PluginData.as_str());
+    let off = if name.contains('*') {
+        table
+            .off
+            .iter()
+            .any(|p| name_key(p) == name_key(&data) || name_key(p) == "plugin-data/*")
+    } else {
+        table.mode_of(&Item {
+            kind: ItemKind::PluginData,
+            name: name.to_string(),
+        }) == Mode::Off
+    };
+    (!off).then(|| {
+        format!(
+            "{pattern} is off, but the plugin's data.json is a separate item ({data}) and still syncs; to turn it off as well: lsync settings set off {data}"
+        )
+    })
+}
+
 /// Why setting `pattern` to `mode` cannot take effect, if it cannot: the
 /// item is never synced, or a more restrictive list still matches it
 /// (`follow theme/X` under `off theme/*`).
@@ -538,6 +565,33 @@ mod tests {
         assert_eq!(it(".obsidian/Plugins/Dataview/data.json"), "plugin-data/Dataview");
         assert_eq!(it(".obsidian/SNIPPETS/a.css"), "snippet/a.css");
         assert_eq!(it(".obsidian/Themes/M/x.css"), "theme/M");
+    }
+
+    #[test]
+    fn turning_a_plugin_off_notes_its_data_item() {
+        let t = |off: &[&str]| SettingsTable {
+            mode: Some(Mode::Share),
+            off: off.iter().map(|s| s.to_string()).collect(),
+            follow: vec![],
+            share: vec![],
+        };
+        let n = plugin_data_note(&t(&["plugin/git"]), Mode::Off, "plugin/git").unwrap();
+        assert!(n.contains("plugin-data/git") && n.contains("still syncs"), "{n}");
+        assert_eq!(
+            plugin_data_note(&t(&["plugin/git", "plugin-data/git"]), Mode::Off, "plugin/git"),
+            None
+        );
+        assert_eq!(
+            plugin_data_note(&t(&["plugin/git", "plugin-data/*"]), Mode::Off, "plugin/git"),
+            None
+        );
+        assert!(plugin_data_note(&t(&["plugin/*"]), Mode::Off, "plugin/*").is_some());
+        assert_eq!(
+            plugin_data_note(&t(&["plugin/*", "plugin-data/*"]), Mode::Off, "plugin/*"),
+            None
+        );
+        assert_eq!(plugin_data_note(&t(&[]), Mode::Follow, "plugin/git"), None);
+        assert_eq!(plugin_data_note(&t(&["theme/x"]), Mode::Off, "theme/x"), None);
     }
 
     #[test]

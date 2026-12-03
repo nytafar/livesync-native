@@ -471,6 +471,9 @@ pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: Se
                 if let Some(why) = livesync_model::settings::ineffective(&t, mode, p) {
                     println!("note: {why}");
                 }
+                if let Some(why) = livesync_model::settings::plugin_data_note(&t, mode, p) {
+                    println!("note: {why}");
+                }
             }
             if new_table {
                 println!(

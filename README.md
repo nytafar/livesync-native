@@ -114,7 +114,7 @@ Off unless the vault has a settings table. With one, a device takes the settings
 
 ```sh
 lsync settings set follow                       # on: take everything from the server, push nothing
-lsync settings set off 'plugin/obsidian-git' 'theme/*'
+lsync settings set off plugin/obsidian-git plugin-data/obsidian-git 'theme/*'
 lsync settings set share 'snippet/*' config/hotkeys.json
 lsync settings ls                               # every item, its mode and its state
 lsync settings publish --dry-run                # what `publish` would replace on the server
@@ -125,11 +125,11 @@ This writes `[vault.NAME.settings]` in `lsync.toml` (`lsync vault edit NAME --un
 ```toml
 [vault.notes.settings]
 mode = "follow"                       # items not named below
-off = ["plugin/obsidian-git", "theme/*"]
+off = ["plugin/obsidian-git", "plugin-data/obsidian-git", "theme/*"]
 share = ["snippet/*", "config/hotkeys.json"]
 ```
 
-**Items** are `config/<file>` (a file directly in `.obsidian/`), `snippet/<file>`, `theme/<name>`, `plugin/<id>` (a plugin's files but `data.json`), `plugin-data/<id>` (its `data.json`) and `other/<name>`; `*` matches within a name. **Modes:**
+**Items** are `config/<file>` (a file directly in `.obsidian/`), `snippet/<file>`, `theme/<name>`, `plugin/<id>` (a plugin's files but `data.json`), `plugin-data/<id>` (its `data.json`: a separate item, so turning a plugin off takes both) and `other/<name>`; `*` matches within a name. **Modes:**
 
 - `off`: never read, written or pushed here.
 - `follow`: taken from the server; nothing from this device is ever pushed.

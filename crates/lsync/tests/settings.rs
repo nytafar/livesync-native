@@ -194,6 +194,15 @@ async fn settings_sync_through_the_cli() {
         json!(["dataview"])
     );
 
+    // A plugin off: its data is a separate item, and the note says so.
+    let out = m.ok(&["--vault", "notes", "settings", "set", "off", "plugin/obsidian-git"]);
+    assert!(
+        out.contains("note: plugin/obsidian-git is off, but the plugin's data.json is a separate item (plugin-data/obsidian-git)"),
+        "{out}"
+    );
+    let out = m.ok(&["--vault", "notes", "settings", "set", "off", "plugin-data/obsidian-git"]);
+    assert!(!out.contains("note:"), "{out}");
+
     // An item off here is still listed, from what the server had.
     put_hidden(&mock, ".obsidian/themes/T/theme.css", "t {}\n");
     let out = m.ok(&["--vault", "notes", "settings", "set", "off", "theme/*"]);
