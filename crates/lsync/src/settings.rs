@@ -327,7 +327,7 @@ fn vault_filters(
 }
 
 fn plugin_off(table: &SettingsTable, id: &str) -> bool {
-    id == LIVESYNC_PLUGIN_ID
+    livesync_model::settings::name_key(id) == LIVESYNC_PLUGIN_ID
         || table.mode_of(&Item {
             kind: ItemKind::Plugin,
             name: id.to_string(),

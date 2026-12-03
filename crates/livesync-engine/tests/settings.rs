@@ -681,6 +681,63 @@ async fn a_document_path_that_leaves_its_place_is_never_taken() {
 }
 
 #[tokio::test]
+async fn never_synced_names_hold_in_any_case_spelling_and_depth() {
+    let env = Env::new().await;
+    let never = [
+        ".obsidian/Workspace.json",
+        ".obsidian/plugins/Obsidian-LiveSync/data.json",
+        ".obsidian/Plugins/obsidian-livesync/main.js",
+        ".obsidian/plugins/ob\u{17f}idian-livesync/data.json",
+        ".obsidian/obsidian.away/plugins/obsidian-livesync/data.json",
+        ".obsidian/obsidian.away/workspace.json",
+    ];
+    for p in never {
+        env.put_hidden(p, b"{\"couchDB_PASSWORD\":\"theirs\"}");
+    }
+    // `off` by a pattern spelled otherwise.
+    env.put_hidden(".obsidian/plugins/git/main.js", b"git();\n");
+    env.put_hidden(".obsidian/app.json", b"{}");
+    let t = || Some(table(Some(Mode::Share), &["plugin/Git"], &[]));
+    let e = env.engine(t());
+    e.sync_once().await.unwrap();
+    for p in never {
+        assert!(env.read(p).is_none(), "{p} was written");
+    }
+    assert!(env.read(".obsidian/plugins/git/main.js").is_none());
+    assert!(env.read(".obsidian/app.json").is_some());
+    let r = e.settings_report();
+    assert_eq!(
+        r.skipped.get("never-synced").map(|p| p.len()),
+        Some(never.len()),
+        "{r:?}"
+    );
+    drop(e);
+
+    // In `share`, such files here are never read or pushed.
+    for p in [
+        ".obsidian/obsidian.away/plugins/obsidian-livesync/data.json",
+        ".obsidian/obsidian.away/workspace.json",
+        ".obsidian/backup/Obsidian-Livesync/data.json",
+        ".obsidian/WORKSPACE.json",
+        ".obsidian/plugins/GIT/main.js",
+    ] {
+        env.write(p, "{\"couchDB_PASSWORD\":\"mine\"}");
+    }
+    let before = revisions(&env.mock);
+    let e = env.engine(t());
+    e.sync_once().await.unwrap();
+    assert_eq!(e.settings_report().pushed, 0, "{:?}", e.settings_report());
+    let after = revisions(&env.mock);
+    assert!(
+        after
+            .iter()
+            .filter(|(k, _)| k.starts_with("i:"))
+            .all(|(k, n)| before.get(k) == Some(n)),
+        "{after:?}"
+    );
+}
+
+#[tokio::test]
 async fn either_stored_type_is_read() {
     let env = Env::new().await;
     // An older plugin stored JSON as `plain`.

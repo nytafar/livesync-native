@@ -299,7 +299,7 @@ fn read_local(root: &Path, rel: &str) -> Local {
 /// the LiveSync plugin and the plugins that are `off` here.
 fn projection_hides(table: &SettingsTable) -> impl Fn(&str) -> bool + '_ {
     move |id: &str| {
-        id == LIVESYNC_PLUGIN_ID
+        livesync_model::settings::name_key(id) == LIVESYNC_PLUGIN_ID
             || table.mode_of(&Item {
                 kind: ItemKind::Plugin,
                 name: id.to_string(),

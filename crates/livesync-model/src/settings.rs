@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::hidden::{in_config_dir, unsafe_path, CONFIG_DIR};
+use crate::path::js_to_lower_case;
 
 /// What kind of thing in `.obsidian/` an item is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -74,23 +75,52 @@ pub fn item_of(vault_path: &str) -> Option<Item> {
     }
     let rest = vault_path.strip_prefix(CONFIG_DIR)?.strip_prefix('/')?;
     let segs: Vec<&str> = rest.split('/').collect();
+    // The folder names are compared as a case-insensitive file system
+    // would take them (`Plugins/` is `plugins/` on macOS).
+    let keys: Vec<String> = segs.iter().map(|s| name_key(s)).collect();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let item = |kind, name: &str| {
         Some(Item {
             kind,
             name: name.to_string(),
         })
     };
-    match segs.as_slice() {
-        [file] => item(ItemKind::Config, file),
-        ["snippets", file] => item(ItemKind::Snippet, file),
+    match (keys.as_slice(), segs.as_slice()) {
+        ([_], [file]) => item(ItemKind::Config, file),
+        (["snippets", _], [_, file]) => item(ItemKind::Snippet, file),
         // A theme is its folder; a file directly in `themes/` (as old
         // Obsidian versions kept them) is a theme of its own name.
-        ["themes", name, ..] => item(ItemKind::Theme, name),
-        ["plugins", id, "data.json"] => item(ItemKind::PluginData, id),
-        ["plugins", id, _, ..] => item(ItemKind::Plugin, id),
-        [first, ..] => item(ItemKind::Other, first),
-        [] => None,
+        (["themes", _, ..], [_, name, ..]) => item(ItemKind::Theme, name),
+        (["plugins", _, "data.json"], [_, id, _]) => item(ItemKind::PluginData, id),
+        (["plugins", _, _, ..], [_, id, _, ..]) => item(ItemKind::Plugin, id),
+        (_, [first, ..]) => item(ItemKind::Other, first),
+        (_, []) => None,
     }
+}
+
+/// The key settings sync compares names by: compatibility-decomposed,
+/// without default-ignorable code points, lower-cased as JavaScript does
+/// (the lower-casing the model uses for IDs), and recomposed. Wider than
+/// any file system's folding (APFS and HFS+ fold case and canonical
+/// equivalents, HFS+ also skips ignorable code points), so a name that a
+/// file system takes for a never-synced one, or for an item a pattern names,
+/// is caught: `Workspace.json`, `worK\u{212a}space.json` (Kelvin sign),
+/// fullwidth letters, `obſidian-livesync` (long s), a zero-width joiner.
+pub fn name_key(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let stripped: String = s.nfkd().filter(|c| !is_ignorable(*c)).collect();
+    js_to_lower_case(&stripped).nfkc().collect()
+}
+
+/// Unicode's default-ignorable code points (DerivedCoreProperties), which
+/// some file systems skip when they compare names.
+fn is_ignorable(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}'
+        | '\u{FFF0}'..='\u{FFF8}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0000}'..='\u{E0FFF}')
 }
 
 /// The plugin that must never sync: its folder holds the credentials, and an
@@ -107,18 +137,20 @@ pub fn never_synced(vault_path: &str) -> Option<&'static str> {
     if unsafe_path(vault_path).is_some() {
         return Some("an unsafe path (an empty, . or .. segment, a NUL or a backslash)");
     }
-    if vault_path.split('/').any(|s| s == "node_modules" || s == ".git") {
+    // At any depth, compared by `name_key`: a folder moved or nested inside
+    // `.obsidian/` (`obsidian.away/plugins/obsidian-livesync/`) still holds
+    // the credentials, and a case-insensitive file system takes
+    // `Workspace.json` for the real file.
+    let keys: Vec<String> = vault_path.split('/').map(name_key).collect();
+    if keys.iter().any(|k| k == "node_modules" || k == ".git") {
         return Some("a node_modules or .git folder");
     }
-    if vault_path.rsplit('/').next() == Some(".DS_Store") {
-        return Some("macOS's folder metadata (.DS_Store)");
+    if keys.iter().any(|k| k == LIVESYNC_PLUGIN_ID) {
+        return Some("the LiveSync plugin (its settings hold credentials)");
     }
-    let item = item_of(vault_path)?;
-    match (item.kind, item.name.as_str()) {
-        (ItemKind::Plugin | ItemKind::PluginData, LIVESYNC_PLUGIN_ID) => {
-            Some("the LiveSync plugin (its settings hold credentials)")
-        }
-        (ItemKind::Config, "workspace.json" | "workspace-mobile.json") => Some("the workspace layout of this device"),
+    match keys.last().map(String::as_str) {
+        Some(".ds_store") => Some("macOS's folder metadata (.DS_Store)"),
+        Some("workspace.json" | "workspace-mobile.json") => Some("the workspace layout of this device"),
         _ => None,
     }
 }
@@ -189,12 +221,14 @@ pub fn check_pattern(p: &str) -> Result<(), String> {
 }
 
 /// Whether `pattern` (checked) names `item`. `*` matches any run of
-/// characters within the name (never the kind).
+/// characters within the name (never the kind). Names are compared by
+/// [`name_key`], so without case on every platform: `off = ["plugin/Git"]`
+/// covers `plugins/git/`, which a case-insensitive file system holds as one.
 pub fn pattern_matches(pattern: &str, item: &Item) -> bool {
     let Some((kind, name)) = pattern.split_once('/') else {
         return false;
     };
-    ItemKind::parse(kind) == Some(item.kind) && glob(name.as_bytes(), item.name.as_bytes())
+    ItemKind::parse(kind) == Some(item.kind) && glob(name_key(name).as_bytes(), name_key(&item.name).as_bytes())
 }
 
 fn glob(p: &[u8], s: &[u8]) -> bool {
@@ -289,7 +323,7 @@ pub fn project_plugin_list(remote: &[u8], hide: impl Fn(&str) -> bool) -> Option
     let mut hidden = Vec::new();
     for e in list {
         let id = e.as_str()?;
-        if id == LIVESYNC_PLUGIN_ID || hide(id) {
+        if name_key(id) == LIVESYNC_PLUGIN_ID || hide(id) {
             hidden.push(id.to_string());
         } else {
             keep.push(id.to_string());
@@ -311,7 +345,7 @@ pub fn project_plugin_list(remote: &[u8], hide: impl Fn(&str) -> bool) -> Option
 /// only a list of plugin IDs that names nothing hidden here (LiveSync, or a
 /// plugin `off` on this device), whatever the local file holds.
 pub fn plugin_list_pushable(remote: Option<&[u8]>, local: &[u8], hide: impl Fn(&str) -> bool) -> Result<(), String> {
-    let hides = |id: &str| id == LIVESYNC_PLUGIN_ID || hide(id);
+    let hides = |id: &str| name_key(id) == LIVESYNC_PLUGIN_ID || hide(id);
     if let Some(r) = remote {
         let p = project_plugin_list(r, hides).ok_or("the remote list is not a list of plugin IDs")?;
         if !p.hidden.is_empty() {
@@ -396,7 +430,8 @@ pub fn without_hidden(result: &[u8], hidden: &[String], keep_livesync: bool) -> 
     let mut removed = false;
     for e in list {
         let id = e.as_str()?;
-        let hide = hidden.iter().any(|h| h == id) && !(keep_livesync && id == LIVESYNC_PLUGIN_ID);
+        let key = name_key(id);
+        let hide = hidden.iter().any(|h| name_key(h) == key) && !(keep_livesync && key == LIVESYNC_PLUGIN_ID);
         if hide {
             removed = true;
         } else {
@@ -463,6 +498,66 @@ mod tests {
         assert!(never_synced(".obsidian/plugins/x/main.js").is_none());
         assert!(never_synced(".obsidian/workspaces.json").is_none());
         assert!(never_synced(".obsidian/plugins/obsidian-livesync-x/main.js").is_none());
+        // Without case, and through what a file system folds or skips.
+        for p in [
+            ".obsidian/Workspace.json",
+            ".obsidian/WORKSPACE-MOBILE.JSON",
+            ".obsidian/wor\u{212a}space.json",
+            ".obsidian/\u{ff57}orkspace.json",
+            ".obsidian/work\u{200d}space.json",
+            ".obsidian/plugins/Obsidian-LiveSync/data.json",
+            ".obsidian/Plugins/obsidian-livesync/data.json",
+            ".obsidian/plugins/ob\u{17f}idian-livesync/data.json",
+            ".obsidian/plugins/x/Node_Modules/a.js",
+            ".obsidian/plugins/x/.GIT/config",
+            ".obsidian/snippets/.ds_store",
+        ] {
+            assert!(never_synced(p).is_some(), "{p:?}");
+        }
+        // At any depth: a folder moved or nested inside `.obsidian/`.
+        for p in [
+            ".obsidian/obsidian.away/plugins/obsidian-livesync/data.json",
+            ".obsidian/obsidian.away/workspace.json",
+            ".obsidian/backup/obsidian-livesync/main.js",
+            ".obsidian/plugins/x/workspace-mobile.json",
+        ] {
+            assert!(never_synced(p).is_some(), "{p:?}");
+        }
+        assert_eq!(it(".obsidian/Plugins/Dataview/data.json"), "plugin-data/Dataview");
+        assert_eq!(it(".obsidian/SNIPPETS/a.css"), "snippet/a.css");
+        assert_eq!(it(".obsidian/Themes/M/x.css"), "theme/M");
+    }
+
+    #[test]
+    fn names_compare_without_case_or_folding_variants() {
+        assert_eq!(name_key("Workspace.JSON"), "workspace.json");
+        assert_eq!(name_key("wor\u{212a}space.json"), "workspace.json");
+        assert_eq!(name_key("ob\u{17f}idian-livesync"), "obsidian-livesync");
+        assert_eq!(name_key("\u{ff4f}bsidian-livesync"), "obsidian-livesync");
+        assert_eq!(name_key("obsidian\u{200b}-livesync"), "obsidian-livesync");
+        // Canonical equivalents are one name.
+        assert_eq!(name_key("Caf\u{e9}"), name_key("cafe\u{301}"));
+        // Other names stay apart.
+        assert_ne!(name_key("dataview"), name_key("dataviews"));
+        // Patterns and the projection go by it.
+        let t = SettingsTable {
+            mode: None,
+            off: vec!["plugin/Git".into(), "theme/m*".into()],
+            follow: vec![],
+            share: vec![],
+        };
+        assert_eq!(t.mode_of(&item("plugin/git")), Mode::Off);
+        assert_eq!(t.mode_of(&item("plugin/GIT")), Mode::Off);
+        assert_eq!(t.mode_of(&item("theme/Minimal")), Mode::Off);
+        assert_eq!(t.mode_of(&item("plugin/gitx")), Mode::Follow);
+        let p = project_plugin_list(br#"["Obsidian-LiveSync","dataview"]"#, |_| false).unwrap();
+        assert_eq!(p.hidden, vec!["Obsidian-LiveSync"]);
+        assert!(plugin_list_pushable(None, br#"["OBSIDIAN-LIVESYNC"]"#, |_| false).is_err());
+        let h = vec!["git".to_string()];
+        assert_eq!(
+            without_hidden(br#"["Git","a"]"#, &h, false).unwrap(),
+            b"[\n  \"a\"\n]".to_vec()
+        );
     }
 
     fn item(s: &str) -> Item {
