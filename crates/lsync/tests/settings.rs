@@ -443,6 +443,7 @@ async fn a_version_with_a_missing_chunk_is_named_and_publish_repairs_it() {
     m.write(".obsidian/app.json", r#"{"theme":"light"}"#);
     let out = m.ok(&["--vault", "notes", "sync"]);
     assert!(out.contains("`lsync settings publish` replaces it"), "{out}");
+    assert!(out.contains("1 to retry"), "{out}");
     let ls = m.ok(&["--vault", "notes", "settings", "ls"]);
     assert!(
         ls.contains("config/app.json") && ls.contains("the server's version cannot be read (a chunk of it is missing)"),

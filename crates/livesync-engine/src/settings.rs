@@ -126,8 +126,9 @@ pub struct SettingsReport {
     /// missing on the server, which nothing can read).
     pub published: Vec<(String, String)>,
     /// Files to try again at the next pass (a local edit raced the write,
-    /// a chunk was missing, an I/O error).
-    pub retry: u64,
+    /// a chunk was missing, an I/O error), each once however many passes
+    /// tried it.
+    pub retry: BTreeSet<String>,
     /// Why a pass did nothing at all (`.obsidian/` missing here), and what
     /// to do.
     pub stopped: Option<String>,
@@ -152,7 +153,8 @@ impl SettingsReport {
 
     /// Anything to tell beyond "nothing to do".
     pub fn is_quiet(&self) -> bool {
-        self.written + self.removed + self.pushed + self.deleted + self.retry == 0
+        self.written + self.removed + self.pushed + self.deleted == 0
+            && self.retry.is_empty()
             && self.stopped.is_none()
             && self.kept.is_empty()
             && self.hidden.is_empty()
@@ -263,7 +265,7 @@ pub fn describe(r: &SettingsReport) -> String {
     n(r.pushed, "pushed");
     n(r.deleted, "deletions pushed");
     n(r.kept.len() as u64, "local versions kept aside");
-    n(r.retry, "to retry");
+    n(r.retry.len() as u64, "to retry");
     if !r.hidden.is_empty() {
         parts.push(format!("plugin list hides {}", r.hidden.join(", ")));
     }
@@ -1058,7 +1060,9 @@ impl Engine {
                         // Neither taken nor removed: the file and its base stay.
                         warn!("settings: {}: not taken ({why}); tried again later", w.path);
                         this.settings_skip(&w.path, key);
-                        this.settings_count(|r| r.retry += 1);
+                        this.settings_count(|r| {
+                            r.retry.insert(w.path.clone());
+                        });
                         retry = true;
                     }
                 }
@@ -1194,7 +1198,9 @@ impl Engine {
                     Ok(wr) if wr.displaced.is_some() => {
                         warn!("settings: {path}: edited while it was written; the edit is put back and the file tried again later");
                         self.put_back(&path, wr.displaced.unwrap(), Some(&wr.state.hash));
-                        self.settings_count(|r| r.retry += 1);
+                        self.settings_count(|r| {
+                            r.retry.insert(path.clone());
+                        });
                         Ok(true)
                     }
                     Ok(_) => {
@@ -1215,12 +1221,16 @@ impl Engine {
                     }
                     Err(WriteError::Diverged { .. }) => {
                         debug!("settings: {path}: changed while it was read; tried again later");
-                        self.settings_count(|r| r.retry += 1);
+                        self.settings_count(|r| {
+                            r.retry.insert(path.clone());
+                        });
                         Ok(true)
                     }
                     Err(e) => {
                         warn!("settings: {path}: {e}; tried again later");
-                        self.settings_count(|r| r.retry += 1);
+                        self.settings_count(|r| {
+                            r.retry.insert(path.clone());
+                        });
                         Ok(true)
                     }
                 }
@@ -1246,16 +1256,22 @@ impl Engine {
                     }
                     Ok(RemoveOutcome::Raced { displaced }) => {
                         self.put_back(&path, displaced, None);
-                        self.settings_count(|r| r.retry += 1);
+                        self.settings_count(|r| {
+                            r.retry.insert(path.clone());
+                        });
                         Ok(true)
                     }
                     Ok(RemoveOutcome::Diverged { .. }) => {
-                        self.settings_count(|r| r.retry += 1);
+                        self.settings_count(|r| {
+                            r.retry.insert(path.clone());
+                        });
                         Ok(true)
                     }
                     Err(e) => {
                         warn!("settings: {path}: cannot remove it ({e}); tried again later");
-                        self.settings_count(|r| r.retry += 1);
+                        self.settings_count(|r| {
+                            r.retry.insert(path.clone());
+                        });
                         Ok(true)
                     }
                 }

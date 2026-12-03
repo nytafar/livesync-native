@@ -831,7 +831,7 @@ fn summary(r: &livesync_engine::settings::SettingsReport) -> String {
         (r.removed, "removed"),
         (r.pushed, "pushed"),
         (r.deleted, "deletions pushed"),
-        (r.retry, "to retry"),
+        (r.retry.len() as u64, "to retry"),
     ] {
         if n > 0 {
             parts.push(format!("{n} {what}"));

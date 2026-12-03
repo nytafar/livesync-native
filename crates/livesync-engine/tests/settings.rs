@@ -748,6 +748,27 @@ async fn a_version_with_a_missing_chunk_is_left_by_a_sync_and_repaired_by_publis
 }
 
 #[tokio::test]
+async fn a_file_to_retry_is_counted_once_however_many_passes_try_it() {
+    let env = Env::new().await;
+    for p in [".obsidian/a.json", ".obsidian/b.json"] {
+        env.mock.put(hidden_entry(
+            p,
+            &["h:never-written".to_string()],
+            1_800_000_000_000,
+            9,
+            true,
+        ));
+    }
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    // A sync makes more than one pass (each tries both files again).
+    assert!(r.passes > 1, "{r:?}");
+    assert_eq!(r.retry.len(), 2, "{r:?}");
+    assert!(livesync_engine::settings::describe(&r).contains("2 to retry"), "{r:?}");
+}
+
+#[tokio::test]
 async fn publish_never_replaces_a_version_that_cannot_be_decrypted() {
     const PASS: &str = "settings test passphrase";
     let env = Env {
