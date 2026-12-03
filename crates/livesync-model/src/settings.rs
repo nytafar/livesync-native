@@ -120,8 +120,9 @@ pub fn item_of_refused(vault_path: &str) -> Option<Item> {
 }
 
 /// The key settings sync compares names by: compatibility-decomposed,
-/// without default-ignorable code points, lower-cased as JavaScript does
-/// (the lower-casing the model uses for IDs), and recomposed. Wider than
+/// without default-ignorable code points, every dash (Unicode category Pd:
+/// the hyphen U+2010, the en dash, ...) as `-`, lower-cased as JavaScript
+/// does (the lower-casing the model uses for IDs), and recomposed. Wider than
 /// any file system's folding (APFS and HFS+ fold case and canonical
 /// equivalents, HFS+ also skips ignorable code points), so a name that a
 /// file system takes for a never-synced one, or for an item a pattern names,
@@ -129,8 +130,39 @@ pub fn item_of_refused(vault_path: &str) -> Option<Item> {
 /// fullwidth letters, `obſidian-livesync` (long s), a zero-width joiner.
 pub fn name_key(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    let stripped: String = s.nfkd().filter(|c| !is_ignorable(*c)).collect();
+    let stripped: String = s
+        .nfkd()
+        .filter(|c| !is_ignorable(*c))
+        .map(|c| if is_dash(c) { '-' } else { c })
+        .collect();
     js_to_lower_case(&stripped).nfkc().collect()
+}
+
+/// Unicode's dash punctuation (General_Category Pd, Unicode 16.0), which a
+/// name can hold in place of `-` and look the same: `obsidian‐livesync`
+/// with U+2010 is the LiveSync plugin's folder to anyone reading it.
+fn is_dash(c: char) -> bool {
+    matches!(
+        c,
+        '\u{002D}' | '\u{058A}' | '\u{05BE}' | '\u{1400}' | '\u{1806}' | '\u{2010}'
+            ..='\u{2015}'
+                | '\u{2E17}'
+                | '\u{2E1A}'
+                | '\u{2E3A}'
+                | '\u{2E3B}'
+                | '\u{2E40}'
+                | '\u{2E5D}'
+                | '\u{301C}'
+                | '\u{3030}'
+                | '\u{30A0}'
+                | '\u{FE31}'
+                | '\u{FE32}'
+                | '\u{FE58}'
+                | '\u{FE63}'
+                | '\u{FF0D}'
+                | '\u{10D6E}'
+                | '\u{10EAD}'
+    )
 }
 
 /// Unicode's default-ignorable code points (DerivedCoreProperties), which
@@ -638,7 +670,44 @@ mod tests {
         assert_eq!(name_key("ob\u{17f}idian-livesync"), "obsidian-livesync");
         assert_eq!(name_key("\u{ff4f}bsidian-livesync"), "obsidian-livesync");
         assert_eq!(name_key("obsidian\u{200b}-livesync"), "obsidian-livesync");
-        // Canonical equivalents are one name.
+        // Every dash (Pd) is `-`.
+        for d in [
+            '\u{058A}',
+            '\u{05BE}',
+            '\u{1400}',
+            '\u{1806}',
+            '\u{2010}',
+            '\u{2011}',
+            '\u{2012}',
+            '\u{2013}',
+            '\u{2014}',
+            '\u{2015}',
+            '\u{2E17}',
+            '\u{2E1A}',
+            '\u{2E3A}',
+            '\u{2E3B}',
+            '\u{2E40}',
+            '\u{2E5D}',
+            '\u{301C}',
+            '\u{3030}',
+            '\u{30A0}',
+            '\u{FE31}',
+            '\u{FE32}',
+            '\u{FE58}',
+            '\u{FE63}',
+            '\u{FF0D}',
+            '\u{10D6E}',
+            '\u{10EAD}',
+        ] {
+            let name = format!("obsidian{d}livesync");
+            assert_eq!(name_key(&name), "obsidian-livesync", "U+{:04X}", d as u32);
+            let path = format!(".obsidian/plugins/{name}/data.json");
+            assert!(never_synced(&path).is_some(), "U+{:04X}", d as u32);
+        }
+        // Nothing wider: other punctuation stays itself.
+        assert_ne!(name_key("obsidian_livesync"), "obsidian-livesync");
+        assert_ne!(name_key("obsidian\u{2212}livesync"), "obsidian-livesync"); // minus sign (Sm)
+                                                                               // Canonical equivalents are one name.
         assert_eq!(name_key("Caf\u{e9}"), name_key("cafe\u{301}"));
         // Other names stay apart.
         assert_ne!(name_key("dataview"), name_key("dataviews"));

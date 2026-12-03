@@ -986,6 +986,9 @@ async fn never_synced_names_hold_in_any_case_spelling_and_depth() {
         ".obsidian/plugins/ob\u{17f}idian-livesync/data.json",
         ".obsidian/obsidian.away/plugins/obsidian-livesync/data.json",
         ".obsidian/obsidian.away/workspace.json",
+        // A hyphen (U+2010) and an en dash for `-`.
+        ".obsidian/plugins/obsidian\u{2010}livesync/data.json",
+        ".obsidian/plugins/obsidian\u{2013}livesync/main.js",
     ];
     for p in never {
         env.put_hidden(p, b"{\"couchDB_PASSWORD\":\"theirs\"}");
@@ -1016,6 +1019,8 @@ async fn never_synced_names_hold_in_any_case_spelling_and_depth() {
         ".obsidian/backup/Obsidian-Livesync/data.json",
         ".obsidian/WORKSPACE.json",
         ".obsidian/plugins/GIT/main.js",
+        ".obsidian/plugins/obsidian\u{2010}livesync/data.json",
+        ".obsidian/plugins/obsidian\u{ff0d}livesync/data.json",
     ] {
         env.write(p, "{\"couchDB_PASSWORD\":\"mine\"}");
     }
