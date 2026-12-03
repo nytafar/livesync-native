@@ -227,16 +227,17 @@ fn states(
         None => Default::default(),
     };
     let mut per_file = Vec::new();
-    // What the last pass found blocking: open conflicts on the server, and
-    // versions there it could not read (by why).
+    // What blocks: open conflicts on the server (as the last pass that
+    // gave found them: a pass that only takes does not look), and versions
+    // there the last pass could not read (by why).
     let last = match index {
         Some(ix) => livesync_engine::settings::last_pass_report(ix)?,
         None => None,
     };
-    let conflicted: std::collections::BTreeSet<String> = last
-        .as_ref()
-        .and_then(|r| r.not_pushed.get(livesync_engine::settings::OPEN_CONFLICTS).cloned())
-        .unwrap_or_default();
+    let conflicted: std::collections::BTreeSet<String> = match index {
+        Some(ix) => livesync_engine::settings::conflicted_paths(ix)?,
+        None => Default::default(),
+    };
     let unreadable: BTreeMap<String, String> = last
         .iter()
         .flat_map(|r| &r.skipped)
@@ -285,10 +286,10 @@ fn states(
             *files.entry(item.clone()).or_default() += 1;
         }
         if let Some(why) = never_synced(path) {
-            // node_modules and .git inside an item do not make the item.
-            if path.split('/').all(|s| s != "node_modules" && s != ".git") {
-                never.insert(item.clone(), why);
-            }
+            // The item is never synced only when all of it is (below):
+            // one such file inside it (.DS_Store, node_modules, .git) does
+            // not make the item.
+            never.entry(item.clone()).or_insert(why);
             continue;
         }
         let share = table.mode_of(&item) == Mode::Share;
@@ -402,7 +403,7 @@ fn states(
     for (item, states) in items {
         let mode = table.mode_of(&item);
         let has = |p: &str| states.iter().any(|s| s.starts_with(p));
-        let state = if let Some(why) = never.get(&item) {
+        let state = if let Some(why) = never.get(&item).filter(|_| states.is_empty()) {
             format!("never synced: {why}")
         } else if mode == Mode::Off {
             "off: not read or written here".to_string()
@@ -967,6 +968,17 @@ mod tests {
         assert_eq!(get("snippet/a.css").state, "to push");
         assert_eq!(get("snippet/a.css").mode, "share");
         assert!(get("other/plugins").state.contains("symlink"), "{s:?}");
+        // An item is never synced only when all of it is: one such file
+        // inside it does not name the item.
+        w(".obsidian/plugins/.DS_Store", "x");
+        w(".obsidian/themes/T/theme.css", "t");
+        w(".obsidian/themes/T/.DS_Store", "x");
+        w(".obsidian/themes/Mac/.DS_Store", "x");
+        let s = item_states(v, None, &table(&[], &[]), None, None).unwrap();
+        let get = |i: &str| s.iter().find(|x| x.item == i).unwrap_or_else(|| panic!("{i}: {s:?}"));
+        assert!(get("other/plugins").state.contains("symlink"), "{s:?}");
+        assert_eq!(get("theme/T").state, "local only", "{s:?}");
+        assert!(get("theme/Mac").state.starts_with("never synced: macOS"), "{s:?}");
     }
 
     #[test]
@@ -1085,12 +1097,12 @@ mod tests {
             })
             .unwrap();
         }
-        // The last pass found open conflicts on hotkeys.json's document.
-        ix.set_meta(
-            "settings_last_pass",
-            r#"{"at_ms":1,"report":{"not_pushed":{"open conflicts on the remote":[".obsidian/hotkeys.json"]}}}"#,
-        )
-        .unwrap();
+        // The last pass that gave found open conflicts on hotkeys.json's
+        // document; the last pass only took (it does not look).
+        ix.set_meta("settings_conflicted", r#"[".obsidian/hotkeys.json"]"#)
+            .unwrap();
+        ix.set_meta("settings_last_pass", r#"{"at_ms":1,"report":{"passes":1}}"#)
+            .unwrap();
         // Kept out by the vault's .gitignore.
         w(".gitignore", "themes/\n.obsidian/themes/\n");
         w(".obsidian/themes/Minimal/theme.css", "t");

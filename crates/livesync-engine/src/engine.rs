@@ -313,6 +313,9 @@ pub struct EngineConfig {
     /// Settings sync (`.obsidian/`): the vault's settings table. `None`: off,
     /// and `.obsidian/` is left alone as ever.
     pub settings: Option<livesync_model::settings::SettingsTable>,
+    /// The vault's name in `lsync.toml`, for advice that names a command
+    /// (`lsync vault edit NAME ...`). `None`: the advice says `VAULT`.
+    pub vault_name: Option<String>,
 }
 
 /// Ends the reason of a remote document held because it cannot be
@@ -479,6 +482,7 @@ impl EngineConfig {
             accept_unencrypted_content: false,
             passphrase_how: PASSPHRASE_HOW_CLI.to_string(),
             settings: None,
+            vault_name: None,
         }
     }
 }

@@ -309,6 +309,7 @@ impl RunConfig {
         ec.sync_dot_paths = w.sync_dot_paths.clone();
         ec.trash = w.trash;
         ec.settings = w.settings.clone();
+        ec.vault_name = Some(self.id.clone()).filter(|s| !s.is_empty());
         if let Some(c) = self.concurrency {
             ec.concurrency = c.max(1);
         }

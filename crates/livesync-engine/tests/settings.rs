@@ -1231,7 +1231,7 @@ async fn a_missing_settings_folder_stops_the_pass() {
     let r = e.settings_report();
     assert_eq!(
         r.stopped.as_deref(),
-        Some(livesync_engine::settings::CONFIG_DIR_MISSING)
+        Some(livesync_engine::settings::config_dir_missing(None).as_str())
     );
     assert_eq!((r.written, r.pushed, r.deleted), (0, 0, 0), "{r:?}");
     assert!(!env.vault().join(".obsidian").exists());

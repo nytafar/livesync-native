@@ -68,8 +68,13 @@ pub const NAME_HAS_CONTROL: &str =
 /// Why a file missing here is not pushed as a deletion.
 pub const NOT_SEEN_SHARED: &str = "missing here since before it was shared: a local matter, not deleted on the server";
 
-/// Why a pass does nothing while `.obsidian/` is missing here.
-pub const CONFIG_DIR_MISSING: &str = ".obsidian/ is missing here, and this device has taken settings before: nothing is taken, removed or pushed. Put .obsidian/ back, or start settings sync over (lsync vault edit VAULT --unset settings, then lsync settings set follow or share)";
+/// Why a pass does nothing while `.obsidian/` is missing here, with the
+/// commands for the vault named `vault` (in `lsync.toml`; `VAULT` when the
+/// engine has no name for it).
+pub fn config_dir_missing(vault: Option<&str>) -> String {
+    let vault = vault.unwrap_or("VAULT");
+    format!(".obsidian/ is missing here, and this device has taken settings before: nothing is taken, removed or pushed. Put .obsidian/ back, or start settings sync over (lsync vault edit {vault} --unset settings, then lsync --vault {vault} settings set follow or share)")
+}
 
 /// Why a sync does not push `community-plugins.json` when the server has
 /// none (or deleted it).
@@ -289,6 +294,20 @@ pub fn describe(r: &SettingsReport) -> String {
 const SETTINGS_LAST: &str = "settings_last_pass";
 /// Index meta: the last pass that changed something (JSON), for `status`.
 const SETTINGS_LAST_CHANGE: &str = "settings_last_change";
+/// Index meta: the files the last pass that gave did not push for open
+/// conflicts on the server (JSON list), for `settings ls`: a pass that
+/// only takes does not look.
+const SETTINGS_CONFLICTED: &str = "settings_conflicted";
+
+/// The files the last pass that gave found with open conflicts on the
+/// server ([`OPEN_CONFLICTS`]).
+pub fn conflicted_paths(ix: &crate::index::Index) -> rusqlite::Result<BTreeSet<String>> {
+    Ok(ix
+        .get_meta(SETTINGS_CONFLICTED)?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
+}
+
 /// Index meta: when a settings file was last written or removed here (ms).
 const SETTINGS_WRITTEN: &str = "settings_written_ms";
 
@@ -805,6 +824,13 @@ impl Engine {
             if pass.written + pass.removed > 0 {
                 ix.set_meta(SETTINGS_WRITTEN, &now.to_string())?;
             }
+            if giving == Giving::Share {
+                let conflicted = pass.not_pushed.get(OPEN_CONFLICTS).cloned().unwrap_or_default();
+                ix.set_meta(
+                    SETTINGS_CONFLICTED,
+                    &serde_json::to_string(&conflicted).unwrap_or_default(),
+                )?;
+            }
             Ok(())
         })?;
         if !pass.is_quiet() {
@@ -820,8 +846,9 @@ impl Engine {
         // over.
         let root = Path::new(&self.inner.vault_canon).to_path_buf();
         if !root.join(CONFIG_DIR).is_dir() && self.with_index(|ix| ix.has_settings_bases())? {
-            warn!("settings: {CONFIG_DIR_MISSING}");
-            self.settings_count(|r| r.stopped = Some(CONFIG_DIR_MISSING.to_string()));
+            let why = config_dir_missing(self.inner.cfg.vault_name.as_deref());
+            warn!("settings: {why}");
+            self.settings_count(|r| r.stopped = Some(why.clone()));
             return Ok(false);
         }
         let mut remote = self.list_hidden().await?;

@@ -263,9 +263,11 @@ async fn a_missing_settings_folder_stops_settings_sync_until_it_starts_over() {
     let out = m.ok(&["--vault", "notes", "sync"]);
     assert!(out.contains("settings         stopped"), "{out}");
     assert!(
-        out.contains("Put .obsidian/ back, or start settings sync over"),
+        out.contains("Put .obsidian/ back, or start settings sync over")
+            && out.contains("lsync vault edit notes --unset settings"),
         "{out}"
     );
+    assert!(!out.contains("VAULT"), "{out}");
     assert!(!m.vault().join(".obsidian").exists());
     let gone = mock.doc(&hidden_doc_id(".obsidian/app.json", true)).unwrap();
     assert!(gone.get("deleted").is_none(), "{gone}");
@@ -458,4 +460,31 @@ async fn a_version_with_a_missing_chunk_is_named_and_publish_repairs_it() {
     let out = m.ok(&["--vault", "notes", "settings", "publish"]);
     assert!(out.contains("repaired .obsidian/app.json"), "{out}");
     assert_eq!(remote_json(&mock, ".obsidian/app.json"), json!({"theme": "light"}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ls_says_a_file_with_open_conflicts_is_not_pushed_after_any_pass() {
+    let mock = Mock::start().await;
+    put_hidden(&mock, ".obsidian/app.json", r#"{"theme":"dark"}"#);
+    put_hidden(&mock, ".obsidian/snippets/a.css", "a {}\n");
+    let m = Machine::new();
+    m.import(&mock);
+    m.ok(&["--vault", "notes", "settings", "set", "share"]);
+    m.ok(&["--vault", "notes", "sync"]);
+    // A second leaf beside the winner (two plugin devices edited at once).
+    let id = hidden_doc_id(".obsidian/app.json", true);
+    let mut branch = mock.doc(&id).unwrap();
+    branch.as_object_mut().unwrap().remove("_conflicts");
+    branch["_rev"] = json!("1-0000");
+    branch["_revisions"] = json!({"start": 1, "ids": ["0000"]});
+    mock.state.lock().unwrap().import(branch);
+    m.write(".obsidian/app.json", r#"{"theme":"light"}"#);
+    // Another file is pushed in the same sync: it comes back through the
+    // changes feed, and the sync's last pass only takes.
+    m.write(".obsidian/snippets/a.css", "b {}\n");
+    let out = m.ok(&["--vault", "notes", "sync"]);
+    assert!(out.contains("not pushed (open conflicts on the remote)"), "{out}");
+    let ls = m.ok(&["--vault", "notes", "settings", "ls"]);
+    let line = ls.lines().find(|l| l.contains("config/app.json")).unwrap();
+    assert!(line.contains("open conflicts on the server"), "{ls}");
 }
