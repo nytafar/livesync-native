@@ -845,6 +845,7 @@ impl Engine {
                 remote: remote_raw.clone(),
                 content: applied.map(<[u8]>::to_vec),
                 seen_ms: vaultfs::now_ms(),
+                pushed: false,
             };
             self.with_index(|ix| ix.set_settings_base(&b))
         };
@@ -1180,7 +1181,12 @@ impl Engine {
                     // is owed (checked above).
                     (None, _) => RemoteDoc::None,
                     (Some(d), Some(b)) if b.rev == d.rev && b.doc_id == d.id => {
-                        if d.deleted {
+                        if d.deleted && b.pushed {
+                            // This device's own deletion, still the server's:
+                            // a file here again (restored as it was, its
+                            // mtime older than the deletion) is pushed.
+                            RemoteDoc::Deleted { seen_ms: i64::MIN }
+                        } else if d.deleted {
                             RemoteDoc::Deleted { seen_ms: b.seen_ms }
                         } else {
                             RemoteDoc::Live
@@ -1430,6 +1436,7 @@ impl Engine {
                     remote: pushed.clone(),
                     content: pushed.clone(),
                     seen_ms: now,
+                    pushed: true,
                 };
                 self.with_index(|ix| ix.set_settings_base(&b))?;
                 if publish {

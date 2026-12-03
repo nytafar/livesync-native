@@ -679,7 +679,7 @@ fn pass_fatal(e: &EngineError) -> bool {
     }
 }
 
-pub(crate) fn mtime_ms(md: &std::fs::Metadata) -> i64 {
+pub fn mtime_ms(md: &std::fs::Metadata) -> i64 {
     md.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())

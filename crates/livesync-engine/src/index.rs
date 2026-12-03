@@ -294,7 +294,8 @@ CREATE TABLE IF NOT EXISTS settings_base (
     rev     TEXT NOT NULL,
     remote  BLOB,
     content BLOB,
-    seen_ms INTEGER NOT NULL
+    seen_ms INTEGER NOT NULL,
+    pushed  INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -328,6 +329,8 @@ pub struct SettingsBase {
     /// plugin list (`None`: deleted).
     pub content: Option<Vec<u8>>,
     pub seen_ms: i64,
+    /// This device pushed `rev` (a change, or the deletion).
+    pub pushed: bool,
 }
 
 pub const SCHEMA_VERSION: &str = "3";
@@ -437,6 +440,7 @@ impl Index {
         }
         idx.conn
             .execute_batch("CREATE INDEX IF NOT EXISTS files_fold ON files(fold);")?;
+        idx.add_settings_columns()?;
         // "2" also after an older binary opened a v3 index and wrote its own
         // version back: the rows recorded before are kept, and the revisions
         // it synced meanwhile are added now.
@@ -447,6 +451,17 @@ impl Index {
             idx.set_meta("schema_version", SCHEMA_VERSION)?;
         }
         Ok(idx)
+    }
+
+    /// Columns settings sync's tables gained after they first shipped (on
+    /// the settings-sync branch): added where missing, defaulting to 0.
+    fn add_settings_columns(&self) -> rusqlite::Result<()> {
+        let has = |table: &str, col: &str| self.conn.prepare(&format!("SELECT {col} FROM {table} LIMIT 0")).is_ok();
+        if !has("settings_base", "pushed") {
+            self.conn
+                .execute_batch("ALTER TABLE settings_base ADD COLUMN pushed INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        Ok(())
     }
 
     /// v1 -> v2: the `fold` column (and the `local_issues` table, created above).
@@ -664,7 +679,7 @@ impl Index {
     pub fn settings_bases(&self) -> rusqlite::Result<Vec<SettingsBase>> {
         let mut st = self
             .conn
-            .prepare("SELECT path, doc_id, rev, remote, content, seen_ms FROM settings_base ORDER BY path")?;
+            .prepare("SELECT path, doc_id, rev, remote, content, seen_ms, pushed FROM settings_base ORDER BY path")?;
         let rows = st.query_map([], |r| {
             Ok(SettingsBase {
                 path: r.get(0)?,
@@ -673,6 +688,7 @@ impl Index {
                 remote: r.get(3)?,
                 content: r.get(4)?,
                 seen_ms: r.get(5)?,
+                pushed: r.get(6)?,
             })
         })?;
         rows.collect()
@@ -680,10 +696,11 @@ impl Index {
 
     pub fn set_settings_base(&self, b: &SettingsBase) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT INTO settings_base(path, doc_id, rev, remote, content, seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO settings_base(path, doc_id, rev, remote, content, seen_ms, pushed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(path) DO UPDATE SET doc_id = excluded.doc_id, rev = excluded.rev,
-               remote = excluded.remote, content = excluded.content, seen_ms = excluded.seen_ms",
-            params![b.path, b.doc_id, b.rev, b.remote, b.content, b.seen_ms],
+               remote = excluded.remote, content = excluded.content, seen_ms = excluded.seen_ms,
+               pushed = excluded.pushed",
+            params![b.path, b.doc_id, b.rev, b.remote, b.content, b.seen_ms, b.pushed],
         )?;
         Ok(())
     }
@@ -956,6 +973,26 @@ mod tests {
     }
 
     #[test]
+    fn an_index_from_before_the_pushed_column_gains_it() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("index.sqlite");
+        drop(Index::open(&p).unwrap());
+        {
+            let c = rusqlite::Connection::open(&p).unwrap();
+            c.execute_batch(
+                "DROP TABLE settings_base;
+                 CREATE TABLE settings_base (path TEXT PRIMARY KEY, doc_id TEXT NOT NULL, rev TEXT NOT NULL,
+                   remote BLOB, content BLOB, seen_ms INTEGER NOT NULL);
+                 INSERT INTO settings_base VALUES ('.obsidian/a.json', 'i:.obsidian/a.json', '1-a', NULL, NULL, 5);",
+            )
+            .unwrap();
+        }
+        let ix = Index::open(&p).unwrap();
+        let b = ix.settings_bases().unwrap();
+        assert_eq!((b.len(), b[0].pushed), (1, false));
+    }
+
+    #[test]
     fn rebuild_reset_keeps_hashes() {
         let ix = Index::open_in_memory().unwrap();
         ix.upsert(&row("a.md", "a.md")).unwrap();
@@ -974,6 +1011,7 @@ mod tests {
             remote: Some(b"{}".to_vec()),
             content: Some(b"{}".to_vec()),
             seen_ms: 1,
+            pushed: false,
         };
         ix.set_settings_base(&base).unwrap();
         ix.set_settings_remote(&[SettingsRemote {

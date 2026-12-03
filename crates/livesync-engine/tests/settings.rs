@@ -871,6 +871,55 @@ async fn share_pushes_changes_new_files_and_deletions_as_the_plugin_stores_them(
     assert!(no_doc_writes(&env.mock), "{:?}", env.mock.writes());
 }
 
+#[tokio::test]
+async fn a_file_restored_after_this_devices_own_deletion_is_pushed_again() {
+    let env = Env::new().await;
+    env.put_hidden(".obsidian/snippets/a.css", b"a {}\n");
+    env.put_hidden(".obsidian/snippets/b.css", b"b {}\n");
+    env.engine(share()).sync_once().await.unwrap();
+    // Deleted here and pushed as a deletion.
+    let path = env.vault().join(".obsidian/snippets/a.css");
+    std::fs::remove_file(&path).unwrap();
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    assert_eq!(e.settings_report().deleted, 1);
+    drop(e);
+    assert_eq!(env.mock.doc(&id(".obsidian/snippets/a.css")).unwrap()["deleted"], true);
+    // Restored as it was, from a backup: its mtime is older than the
+    // deletion.
+    env.write(".obsidian/snippets/a.css", "a {}\n");
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    assert_eq!(e.settings_report().pushed, 1, "{:?}", e.settings_report());
+    let d = env.mock.doc(&id(".obsidian/snippets/a.css")).unwrap();
+    assert!(d.get("deleted").is_none() || d["deleted"] == false, "{d}");
+    assert_eq!(env.mock.content(&id(".obsidian/snippets/a.css")).unwrap(), b"a {}\n");
+    drop(e);
+
+    // A deletion another device made is not undone by an old file here.
+    env.delete_hidden(".obsidian/snippets/b.css");
+    let b = env.vault().join(".obsidian/snippets/b.css");
+    env.engine(share()).sync_once().await.unwrap();
+    assert!(!b.exists());
+    env.write(".obsidian/snippets/b.css", "b {}\n");
+    std::fs::File::options()
+        .write(true)
+        .open(&b)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    assert_eq!(e.settings_report().pushed, 0, "{:?}", e.settings_report());
+}
+
 fn no_doc_writes(m: &Mock) -> bool {
     m.writes().iter().all(|(_, p)| p.contains("/_local/"))
 }

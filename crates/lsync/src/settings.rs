@@ -135,8 +135,12 @@ pub fn item_states(
         Some(ix) => ix.settings_remote()?,
         None => vec![],
     };
-    let deleted_there: std::collections::BTreeSet<String> =
-        listing.iter().filter(|r| r.deleted).map(|r| r.path.clone()).collect();
+    // Deleted with `deleted: true`, at which revision.
+    let deleted_there: BTreeMap<String, String> = listing
+        .iter()
+        .filter(|r| r.deleted)
+        .map(|r| (r.path.clone(), r.rev.clone()))
+        .collect();
     let server: BTreeMap<String, livesync_engine::index::SettingsRemote> = listing
         .into_iter()
         .filter(|r| !r.deleted)
@@ -194,7 +198,7 @@ pub fn item_states(
                 (Some(Found::Symlink), _) => "symlink".into(),
                 _ if below_symlink(vault, path) => "symlink".into(),
                 // Taken once, not on the server now: kept here, never removed.
-                (Some(Found::File(_)), Some(b)) if deleted_there.contains(path.as_str()) && b.content.is_some() => {
+                (Some(Found::File(_)), Some(b)) if deleted_there.contains_key(path.as_str()) && b.content.is_some() => {
                     "deleted on the server, not removed here yet".into()
                 }
                 (Some(Found::File(_)), Some(b)) if listed && on_server.is_none() && b.content.is_some() => {
@@ -209,7 +213,15 @@ pub fn item_states(
                     Some(_) if share => "to push".into(),
                     Some(_) => "local override".into(),
                     // Deleted on the server: kept here, never pushed back
-                    // unless it changes here.
+                    // unless it changes here after the deletion, or the
+                    // deletion was this device's own (the file came back).
+                    None if share && b.pushed && deleted_there.get(path.as_str()) == Some(&b.rev) => "to push".into(),
+                    None if share
+                        && std::fs::symlink_metadata(vault.join(path))
+                            .is_ok_and(|m| livesync_engine::push::mtime_ms(&m) > b.seen_ms) =>
+                    {
+                        "to push".into()
+                    }
                     None => "local only".into(),
                 },
                 (Some(Found::File(_)), None) if share => "to push".into(),
@@ -650,6 +662,7 @@ mod tests {
                 remote: Some(content.as_bytes().to_vec()),
                 content: Some(content.as_bytes().to_vec()),
                 seen_ms: 1,
+                pushed: false,
             })
             .unwrap();
         };
@@ -672,6 +685,25 @@ mod tests {
         base(".obsidian/graph.json", "{}");
         w(".obsidian/types.json", "{}");
         base(".obsidian/types.json", "{}");
+        // Deleted on the server by this device, then back here as it was
+        // (its mtime before the deletion): to push. The same file after
+        // another device's deletion stays local.
+        for (rel, pushed) in [
+            (".obsidian/snippets/back.css", true),
+            (".obsidian/snippets/theirs.css", false),
+        ] {
+            w(rel, "b");
+            ix.set_settings_base(&SettingsBase {
+                path: rel.into(),
+                doc_id: format!("i:{rel}"),
+                rev: "2-f".into(),
+                remote: None,
+                content: None,
+                seen_ms: i64::MAX,
+                pushed,
+            })
+            .unwrap();
+        }
         ix.set_meta("settings_last_pass", "{}").unwrap();
         // Kept out by the vault's .gitignore.
         w(".gitignore", "themes/\n.obsidian/themes/\n");
@@ -717,6 +749,14 @@ mod tests {
                 deleted: true,
                 ..seen(".obsidian/types.json", "2-e", 0)
             },
+            livesync_engine::index::SettingsRemote {
+                deleted: true,
+                ..seen(".obsidian/snippets/back.css", "2-f", 0)
+            },
+            livesync_engine::index::SettingsRemote {
+                deleted: true,
+                ..seen(".obsidian/snippets/theirs.css", "2-f", 0)
+            },
         ])
         .unwrap();
         let s = item_states(&v, Some(&ix), &t, Some(&f), Some(10 << 20)).unwrap();
@@ -740,6 +780,8 @@ mod tests {
         assert_eq!(get("snippet/lost.css"), "to push: not on the server");
         assert_eq!(get("config/graph.json"), "not on the server (kept here)");
         assert_eq!(get("config/types.json"), "deleted on the server, not removed here yet");
+        assert_eq!(get("snippet/back.css"), "to push");
+        assert_eq!(get("snippet/theirs.css"), "local only");
         assert!(get("snippet/huge.css").starts_with("over the size limit (52428800 bytes; max_size_mb is 10 MB)"));
         assert!(get("plugin/git").starts_with("off"));
         let th = get("theme/Minimal");
