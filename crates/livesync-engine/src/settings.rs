@@ -41,6 +41,9 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use tracing::{debug, info, warn};
 
+/// Why a file is not pushed onto the server's document.
+pub const OPEN_CONFLICTS: &str = "open conflicts on the remote";
+
 /// Why a file missing here is not pushed as a deletion.
 pub const NOT_SEEN_SHARED: &str = "missing here since before it was shared: a local matter, not deleted on the server";
 
@@ -104,6 +107,22 @@ pub struct SettingsReport {
 }
 
 impl SettingsReport {
+    /// Whether files changed: written, removed, pushed, or kept aside.
+    pub fn changed(&self) -> bool {
+        self.written + self.removed + self.pushed + self.deleted > 0 || !self.kept.is_empty()
+    }
+
+    /// Files held, skipped or not pushed for a reason worth telling: what
+    /// a summary must not call "nothing to do".
+    pub fn waiting(&self) -> usize {
+        self.skipped
+            .iter()
+            .filter(|(w, _)| is_loud_skip(w))
+            .map(|(_, p)| p.len())
+            .sum::<usize>()
+            + self.not_pushed.values().map(BTreeSet::len).sum::<usize>()
+    }
+
     /// Anything to tell beyond "nothing to do".
     pub fn is_quiet(&self) -> bool {
         self.written + self.removed + self.pushed + self.deleted + self.retry == 0
@@ -116,8 +135,12 @@ impl SettingsReport {
     }
 }
 
-/// Reasons for not taking a file that are worth a line every pass (`off`
-/// and never-synced paths are as asked, and shown by `settings ls`).
+/// Whether a reason for not taking a file is worth a line every pass
+/// (`off` and never-synced paths are as asked, and shown by `settings ls`).
+pub fn is_loud_skip(why: &str) -> bool {
+    LOUD_SKIPS.contains(&why)
+}
+
 const LOUD_SKIPS: [&str; 9] = [
     "too-large",
     "symlink",
@@ -138,6 +161,10 @@ pub struct SettingsStatus {
     pub last_pass_ms: Option<i64>,
     /// What it did.
     pub last: SettingsReport,
+    /// The last pass that changed something (wrote, removed, pushed or
+    /// kept a file aside), when the last pass did not.
+    pub last_change_ms: Option<i64>,
+    pub last_change: Option<SettingsReport>,
     /// When a settings file here was last written or removed.
     pub written_ms: Option<i64>,
     /// When Obsidian last saved its workspace (`.obsidian/workspace.json`):
@@ -155,12 +182,26 @@ struct LastPass {
     report: SettingsReport,
 }
 
+/// The last settings pass's report, as kept in the index (`None`: no pass
+/// yet).
+pub fn last_pass_report(ix: &crate::index::Index) -> rusqlite::Result<Option<SettingsReport>> {
+    Ok(ix
+        .get_meta(SETTINGS_LAST)?
+        .and_then(|l| serde_json::from_str::<LastPass>(&l).ok())
+        .map(|l| l.report))
+}
+
 /// [`SettingsStatus`] from the index of the vault at `vault`.
 pub(crate) fn settings_status(ix: &crate::index::Index, vault: &Path) -> rusqlite::Result<Option<SettingsStatus>> {
     let Some(last) = ix.get_meta(SETTINGS_LAST)? else {
         return Ok(None);
     };
     let last: Option<LastPass> = serde_json::from_str(&last).ok();
+    let change: Option<LastPass> = match ix.get_meta(SETTINGS_LAST_CHANGE)? {
+        Some(c) => serde_json::from_str(&c).ok(),
+        None => None,
+    };
+    let change = change.filter(|c| last.as_ref().is_some_and(|l| !l.report.changed() && c.at_ms <= l.at_ms));
     let written_ms = ix.get_meta(SETTINGS_WRITTEN)?.and_then(|v| v.parse().ok());
     let obsidian_saved_ms = std::fs::metadata(vault.join(CONFIG_DIR).join("workspace.json"))
         .ok()
@@ -168,6 +209,8 @@ pub(crate) fn settings_status(ix: &crate::index::Index, vault: &Path) -> rusqlit
     Ok(Some(SettingsStatus {
         last_pass_ms: last.as_ref().map(|l| l.at_ms),
         last: last.map(|l| l.report).unwrap_or_default(),
+        last_change_ms: change.as_ref().map(|c| c.at_ms),
+        last_change: change.map(|c| c.report),
         written_ms,
         obsidian_saved_ms,
         changed_since_obsidian: matches!((written_ms, obsidian_saved_ms), (Some(w), Some(o)) if w > o),
@@ -213,6 +256,8 @@ pub fn describe(r: &SettingsReport) -> String {
 
 /// Index meta: the last pass (`LastPass` as JSON).
 const SETTINGS_LAST: &str = "settings_last_pass";
+/// Index meta: the last pass that changed something (JSON), for `status`.
+const SETTINGS_LAST_CHANGE: &str = "settings_last_change";
 /// Index meta: when a settings file was last written or removed here (ms).
 const SETTINGS_WRITTEN: &str = "settings_written_ms";
 
@@ -549,6 +594,9 @@ impl Engine {
         .unwrap_or_default();
         self.with_index(|ix| {
             ix.set_meta(SETTINGS_LAST, &last)?;
+            if pass.changed() {
+                ix.set_meta(SETTINGS_LAST_CHANGE, &last)?;
+            }
             if pass.written + pass.removed > 0 {
                 ix.set_meta(SETTINGS_WRITTEN, &now.to_string())?;
             }
@@ -1430,7 +1478,7 @@ impl Engine {
                 "settings: {}: the remote document has open conflicts; not pushed (resolve them on a plugin device)",
                 p.path
             );
-            self.settings_not_pushed(&p.path, "open conflicts on the remote");
+            self.settings_not_pushed(&p.path, OPEN_CONFLICTS);
             return Ok(false);
         }
         let what = match (&p.action, &current) {

@@ -134,11 +134,17 @@ async fn settings_sync_through_the_cli() {
     assert!(ls.contains("config/app.json") && ls.contains("local override"), "{ls}");
     let st = m.ok(&["--vault", "notes", "status"]);
     assert!(st.contains("settings        last pass"), "{st}");
+    // The last pass changed nothing; the one before took two files.
+    assert!(st.contains("last change") && st.contains("2 taken"), "{st}");
     let v: Value = serde_json::from_str(&m.ok(&["--vault", "notes", "status", "--json"])).unwrap();
     assert!(v["settings"]["last_pass_ms"].is_i64(), "{v}");
 
     // Snippets shared: the new one is pushed, the follow override is not.
     let out = m.ok(&["--vault", "notes", "settings", "set", "share", "snippet/*"]);
+    assert!(
+        out.contains("snippet/*: share (taken from the server, and what changes here is pushed"),
+        "{out}"
+    );
     assert!(
         out.contains("the next sync pushes 1 file(s) that differ from the server's:")
             && out.contains("  .obsidian/snippets/mine.css  (to push)"),
@@ -293,4 +299,55 @@ async fn a_file_removed_while_followed_is_not_deleted_once_shared_again() {
     assert!(out.contains("a local matter, not deleted on the server"), "{out}");
     let d = mock.doc(&hidden_doc_id(".obsidian/snippets/wide.css", true)).unwrap();
     assert!(d.get("deleted").is_none(), "{d}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_plugin_guard_says_its_sentence_once_and_ls_survives_a_closed_pipe() {
+    let mock = Mock::start().await;
+    let m = Machine::new();
+    m.import(&mock);
+    m.ok(&["--vault", "notes", "settings", "set", "follow"]);
+    m.write(".obsidian/community-plugins.json", r#"["obsidian-livesync"]"#);
+    for args in [
+        &["--vault", "notes", "settings", "publish", "--dry-run"][..],
+        &["--vault", "notes", "settings", "publish"],
+        &["--vault", "notes", "sync"],
+    ] {
+        let (code, out, err) = m.code(args);
+        assert_ne!(code, 0, "{args:?}");
+        let said = format!("{out}{err}");
+        assert_eq!(
+            said.matches("the plugin and this client would both write").count(),
+            1,
+            "{args:?}: {said}"
+        );
+    }
+
+    // `lsync settings ls | head`: the reader goes away first.
+    for i in 0..40 {
+        m.write(&format!(".obsidian/snippets/s{i}.css"), "s {}\n");
+    }
+    for args in [
+        &["--vault", "notes", "settings", "ls"][..],
+        &["--vault", "notes", "settings", "ls", "--json"],
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lsync"))
+            .env_clear()
+            .env("HOME", m.root.join("home"))
+            .env("XDG_CONFIG_HOME", m.root.join("config"))
+            .env("XDG_STATE_HOME", m.root.join("state"))
+            .env("LSYNC_RUNTIME_DIR", m.root.join("run"))
+            .current_dir(&m.root)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {err}");
+    }
 }

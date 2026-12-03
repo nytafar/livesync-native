@@ -67,6 +67,21 @@ pub struct ItemState {
     pub files: usize,
 }
 
+/// A share file the last pass did not push: the server's document has
+/// conflicting revisions.
+const CONFLICTED: &str = "open conflicts on the server: nothing pushed until they are resolved (on a plugin device)";
+
+/// What a mode does, as `settings set` says it.
+fn mode_meaning(m: Mode) -> &'static str {
+    match m {
+        Mode::Off => "never read or written here, and nothing of it pushed",
+        Mode::Follow => "taken from the server (merged with changes here); nothing pushed",
+        Mode::Share => {
+            "taken from the server, and what changes here is pushed: edits, new files, and deletions of files seen here while shared"
+        }
+    }
+}
+
 /// A file under `.obsidian/` as found locally.
 enum Found {
     File(Vec<u8>),
@@ -144,6 +159,13 @@ fn states(
         None => Default::default(),
     };
     let mut per_file = Vec::new();
+    // What the last pass found blocking: open conflicts on the server.
+    let conflicted: std::collections::BTreeSet<String> = match index {
+        Some(ix) => livesync_engine::settings::last_pass_report(ix)?
+            .and_then(|r| r.not_pushed.get(livesync_engine::settings::OPEN_CONFLICTS).cloned())
+            .unwrap_or_default(),
+        None => Default::default(),
+    };
     let bases: BTreeMap<String, livesync_engine::index::SettingsBase> = match index {
         Some(ix) => ix.settings_bases()?.into_iter().map(|b| (b.path.clone(), b)).collect(),
         None => BTreeMap::new(),
@@ -256,6 +278,9 @@ fn states(
             }
         };
         let mut state = state;
+        if share && conflicted.contains(path.as_str()) {
+            state = CONFLICTED.into();
+        }
         if path == PLUGIN_LIST {
             let hidden = base
                 .and_then(|b| b.remote.as_deref())
@@ -298,6 +323,7 @@ fn states(
             s.clone()
         } else {
             [
+                CONFLICTED,
                 "on the server, not taken yet",
                 "not on the server (kept here)",
                 "deleted on the server, not removed here yet",
@@ -370,6 +396,17 @@ fn after_set(ctx: &Setup, name: &str, v: &livesync_host::config::Vault, t: &Sett
         println!("  {p}  ({s})");
     }
     Ok(())
+}
+
+/// Print `text` to stdout; a reader that went away (`| head`) is not an
+/// error.
+fn print_to_pipe(text: &str) -> Result<()> {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// How long ago `ms` (since the epoch) was, roughly.
@@ -475,11 +512,17 @@ pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: Se
                     println!("note: {why}");
                 }
             }
+            let what = if patterns.is_empty() {
+                "items no list names".to_string()
+            } else {
+                patterns.join(", ")
+            };
             if new_table {
                 println!(
                     "settings sync is on for vault {name}: .obsidian/ is synced item by item, as the table below says"
                 );
             }
+            println!("{what}: {} ({})", mode.as_str(), mode_meaning(mode));
             println!("[vault.{name}.settings]");
             println!("  default  {}", t.default_mode().as_str());
             for (label, l) in [("off", &t.off), ("follow", &t.follow), ("share", &t.share)] {
@@ -510,24 +553,33 @@ pub fn run(ctx: &Setup, sel: &Selected, cfg: &crate::config::FileConfig, cmd: Se
             let filters = vault_filters(v, &folder, ix.as_ref());
             let max_size = v.max_size_mb.filter(|m| *m > 0).map(|m| m * 1024 * 1024);
             let states = item_states(&folder, ix.as_ref(), t, filters.as_ref(), max_size)?;
+            // Written whole, and a reader that stops early (`| head`) ends
+            // the listing, not the program.
+            let mut out = String::new();
             if json {
-                println!("{}", serde_json::to_string_pretty(&states)?);
-                return Ok(0);
+                out = serde_json::to_string_pretty(&states)? + "\n";
+            } else {
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    out,
+                    "settings of vault {name}: {} by default",
+                    t.default_mode().as_str()
+                );
+                let seen = ix
+                    .as_ref()
+                    .and_then(|ix| ix.settings_remote().ok())
+                    .and_then(|r| r.iter().map(|r| r.seen_ms).max());
+                let _ = match (&ix, seen) {
+                    (None, _) => writeln!(out, "  (no index yet: nothing taken from the server so far)"),
+                    (Some(_), None) => writeln!(out, "  (the server's settings not listed yet: run a sync)"),
+                    (Some(_), Some(ms)) => writeln!(out, "  (the server's settings as of the last sync, {})", age(ms)),
+                };
+                let w = states.iter().map(|s| s.item.len()).max().unwrap_or(4).max(4);
+                for s in &states {
+                    let _ = writeln!(out, "  {:<w$}  {:<6}  {}", s.item, s.mode, s.state);
+                }
             }
-            println!("settings of vault {name}: {} by default", t.default_mode().as_str());
-            let seen = ix
-                .as_ref()
-                .and_then(|ix| ix.settings_remote().ok())
-                .and_then(|r| r.iter().map(|r| r.seen_ms).max());
-            match (&ix, seen) {
-                (None, _) => println!("  (no index yet: nothing taken from the server so far)"),
-                (Some(_), None) => println!("  (the server's settings not listed yet: run a sync)"),
-                (Some(_), Some(ms)) => println!("  (the server's settings as of the last sync, {})", age(ms)),
-            }
-            let w = states.iter().map(|s| s.item.len()).max().unwrap_or(4).max(4);
-            for s in &states {
-                println!("  {:<w$}  {:<6}  {}", s.item, s.mode, s.state);
-            }
+            print_to_pipe(&out)?;
             Ok(0)
         }
     }
@@ -565,26 +617,40 @@ fn publish(
             livesync_engine::settings::PLUGIN_LIST_CREATED
         );
     }
-    if dry_run {
-        if r.published.is_empty() {
-            println!("nothing to publish: the server has this device's share files already");
-        } else {
-            println!(
-                "would publish {} file(s) from this device to the server:",
-                r.published.len()
-            );
-            for (p, what) in &r.published {
-                println!("  {what:<8} {p}");
-            }
-            println!("run `lsync settings publish` without --dry-run to write them");
-        }
-    } else if r.pushed == 0 {
-        println!("nothing published: the server has this device's share files already");
-    } else {
-        println!("published {} file(s) to the server", r.pushed);
-    }
+    print!("{}", publish_text(&r, dry_run));
     print_details(&r, "  ");
     Ok(0)
+}
+
+/// What `publish` says before the details: what it published, or would,
+/// and never that there is nothing to publish while files are held back.
+fn publish_text(r: &livesync_engine::settings::SettingsReport, dry_run: bool) -> String {
+    let waiting = r.waiting();
+    let mut out = String::new();
+    if dry_run && !r.published.is_empty() {
+        out += &format!(
+            "would publish {} file(s) from this device to the server:\n",
+            r.published.len()
+        );
+        for (p, what) in &r.published {
+            out += &format!("  {what:<8} {p}\n");
+        }
+        out += "run `lsync settings publish` without --dry-run to write them\n";
+        if waiting > 0 {
+            out += &format!("{waiting} other file(s) would not be published (below)\n");
+        }
+        return out;
+    }
+    let done = if dry_run { 0 } else { r.pushed };
+    match (done, waiting, dry_run) {
+        (0, 0, true) => out += "nothing to publish: the server has this device's share files already\n",
+        (0, 0, false) => out += "nothing published: the server has this device's share files already\n",
+        (0, n, true) => out += &format!("nothing would be published now: {n} file(s) held back (below)\n"),
+        (0, n, false) => out += &format!("nothing published: {n} file(s) held back (below)\n"),
+        (d, 0, _) => out += &format!("published {d} file(s) to the server\n"),
+        (d, n, _) => out += &format!("published {d} file(s) to the server; {n} file(s) held back (below)\n"),
+    }
+    out
 }
 
 /// Paths, shortened to the first few.
@@ -622,10 +688,11 @@ fn summary(r: &livesync_engine::settings::SettingsReport) -> String {
             parts.push(format!("{n} {what}"));
         }
     }
-    if parts.is_empty() {
-        "nothing to do".into()
-    } else {
-        parts.join(", ")
+    let waiting = r.waiting();
+    match (parts.is_empty(), waiting) {
+        (true, 0) => "nothing to do".into(),
+        (true, n) => format!("nothing changed; {n} file(s) held, skipped or not pushed (below)"),
+        (false, _) => parts.join(", "),
     }
 }
 
@@ -678,6 +745,13 @@ pub fn print_status(st: &livesync_engine::settings::SettingsStatus, fmt_ms: impl
         summary(&st.last)
     );
     print_details(&st.last, "                ");
+    if let Some(c) = &st.last_change {
+        println!(
+            "                last change {}: {}",
+            fmt_ms(st.last_change_ms),
+            summary(c)
+        );
+    }
     if st.changed_since_obsidian {
         println!(
             "                settings changed here ({}) after Obsidian last saved its workspace ({}): reopen Obsidian to load them",
@@ -726,6 +800,56 @@ mod tests {
         assert_eq!(get("snippet/a.css").state, "to push");
         assert_eq!(get("snippet/a.css").mode, "share");
         assert!(get("other/plugins").state.contains("symlink"), "{s:?}");
+    }
+
+    #[test]
+    fn summaries_never_say_nothing_to_do_while_files_wait() {
+        use livesync_engine::settings::SettingsReport;
+        let quiet = SettingsReport::default();
+        assert_eq!(summary(&quiet), "nothing to do");
+        let mut held = SettingsReport::default();
+        held.not_pushed
+            .entry("deletion held".into())
+            .or_default()
+            .insert(".obsidian/a.json".into());
+        held.skipped
+            .entry("removal-held-many".into())
+            .or_default()
+            .insert(".obsidian/b.json".into());
+        // As asked: not waiting.
+        held.skipped
+            .entry("off".into())
+            .or_default()
+            .insert(".obsidian/c.json".into());
+        assert_eq!(
+            summary(&held),
+            "nothing changed; 2 file(s) held, skipped or not pushed (below)"
+        );
+        let stopped = SettingsReport {
+            stopped: Some("x".into()),
+            ..Default::default()
+        };
+        assert!(summary(&stopped).starts_with("stopped"));
+
+        // Publish, in both runs.
+        assert!(publish_text(&quiet, true).starts_with("nothing to publish"));
+        assert!(publish_text(&quiet, false).starts_with("nothing published: the server has"));
+        assert_eq!(
+            publish_text(&held, true),
+            "nothing would be published now: 2 file(s) held back (below)\n"
+        );
+        assert_eq!(
+            publish_text(&held, false),
+            "nothing published: 2 file(s) held back (below)\n"
+        );
+        let mut some = held.clone();
+        some.published.push((".obsidian/d.json".into(), "replace".into()));
+        assert!(publish_text(&some, true).ends_with("2 other file(s) would not be published (below)\n"));
+        some.pushed = 1;
+        assert_eq!(
+            publish_text(&some, false),
+            "published 1 file(s) to the server; 2 file(s) held back (below)\n"
+        );
     }
 
     #[test]
@@ -794,7 +918,12 @@ mod tests {
             })
             .unwrap();
         }
-        ix.set_meta("settings_last_pass", "{}").unwrap();
+        // The last pass found open conflicts on hotkeys.json's document.
+        ix.set_meta(
+            "settings_last_pass",
+            r#"{"at_ms":1,"report":{"not_pushed":{"open conflicts on the remote":[".obsidian/hotkeys.json"]}}}"#,
+        )
+        .unwrap();
         // Kept out by the vault's .gitignore.
         w(".gitignore", "themes/\n.obsidian/themes/\n");
         w(".obsidian/themes/Minimal/theme.css", "t");
@@ -858,7 +987,7 @@ mod tests {
                 .clone()
         };
         assert_eq!(get("config/app.json"), "in sync");
-        assert_eq!(get("config/hotkeys.json"), "to push");
+        assert_eq!(get("config/hotkeys.json"), CONFLICTED);
         assert_eq!(get("config/appearance.json"), "local override");
         assert_eq!(get("snippet/gone.css"), "to delete on the server");
         assert_eq!(

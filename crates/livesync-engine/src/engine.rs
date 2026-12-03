@@ -479,8 +479,10 @@ impl EngineConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    /// Not the error's source: the message carries the refusal already, and
+    /// an error chain (`{e:#}`) would print its sentence twice.
     #[error("refused: {0}")]
-    Refused(#[from] Refusal),
+    Refused(Refusal),
     #[error(transparent)]
     Remote(#[from] RemoteError),
     #[error("index: {0}")]
@@ -490,6 +492,12 @@ pub enum EngineError {
     Busy(String),
     #[error("{0}")]
     Other(String),
+}
+
+impl From<Refusal> for EngineError {
+    fn from(r: Refusal) -> Self {
+        EngineError::Refused(r)
+    }
 }
 
 impl EngineError {

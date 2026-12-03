@@ -718,7 +718,7 @@ impl Index {
         self.atomically(|ix| {
             ix.conn.execute_batch(
                 "DELETE FROM settings_base; DELETE FROM settings_remote;
-                 DELETE FROM meta WHERE key IN ('settings_last_pass', 'settings_written_ms');",
+                 DELETE FROM meta WHERE key IN ('settings_last_pass', 'settings_last_change', 'settings_written_ms');",
             )
         })
     }
