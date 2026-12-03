@@ -1087,3 +1087,53 @@ fn settings_sync_runs_in_the_service_and_publish_previews_beside_it() {
     assert!(e.contains("--dry-run` runs beside it"), "{e}");
     assert_eq!(svc.stop(), Some(0));
 }
+
+#[test]
+fn settings_removals_that_trickle_in_under_the_service_are_held_once_too_many() {
+    // A folder deleted on a plugin device reaches the service one document
+    // at a time, and the service makes a pass for each.
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    let snip = |i: usize| format!(".obsidian/snippets/s{i:02}.css");
+    for i in 0..30 {
+        put_hidden(&mock, &snip(i), "s\n");
+    }
+    let m = Machine::with_vault(&mock);
+    let cfg = m.root.join("config/lsync/lsync.toml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str("\n[vault.notes.settings]\nmode = \"follow\"\n");
+    std::fs::write(&cfg, text).unwrap();
+    std::fs::create_dir_all(m.folder("notes")).unwrap();
+    let file = |i: usize| m.folder("notes").join(snip(i));
+    let delete = |i: usize| {
+        let id = livesync_model::hidden::hidden_doc_id(&snip(i), true);
+        let stored = mock.doc(&id).unwrap();
+        mock.put(livesync_model::hidden::hidden_deletion(
+            &stored,
+            &snip(i),
+            1_800_000_000_000,
+        ));
+    };
+
+    let svc = m.spawn(&["serve"], "serve.log");
+    wait_until("the snippets taken in the service", || {
+        (0..30).all(|i| file(i).exists())
+    });
+    for i in 0..10 {
+        delete(i);
+        wait_until(&format!("snippet {i} removed"), || !file(i).exists());
+    }
+    delete(10);
+    wait_until("the eleventh held", || svc.log().contains("not removing them here"));
+    delete(11);
+    wait_until("the twelfth held as well", || {
+        svc.log()
+            .contains("2 settings file(s) deleted on the server; 12 of 30 with the 10 removed here")
+    });
+    assert!(file(10).exists() && file(11).exists(), "{}", svc.log());
+    // Released through the service, as the note mass-delete stop is.
+    let out = m.ok(&["--vault", "notes", "sync", "--allow-mass-delete"]);
+    assert!(out.contains("2 removed"), "{out}");
+    assert!(!file(10).exists() && !file(11).exists());
+    assert_eq!(svc.stop(), Some(0));
+}

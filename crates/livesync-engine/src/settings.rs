@@ -334,10 +334,60 @@ const MASS_CHANGE_ANY: usize = 10;
 /// (the bases with content at the start of the pass).
 const MASS_CHANGE_HALF: usize = 5;
 
-/// Whether `n` removals (or deletions) in one pass are too many at once,
-/// against `shared` bases with content at the start of the pass.
+/// Whether `n` removals (or deletions) are too many, against `shared` files
+/// (bases with content, and the ones removed within the window).
 fn mass_change(n: usize, shared: usize) -> bool {
     n > MASS_CHANGE_ANY || (n > MASS_CHANGE_HALF && n * 2 > shared)
+}
+
+/// Index meta: the removals settings sync made within the window and
+/// whether the limits tripped, for each side (`Removals` as JSON). Kept in
+/// the index so the count survives passes and a restart.
+const SETTINGS_REMOVALS: &str = "settings_removals";
+
+/// Which way a removal goes: a file removed here after a deletion on the
+/// server (take), or a deletion pushed for a file missing here (give).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Take,
+    Give,
+}
+
+/// One side's recent removals.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Window {
+    /// When each was made (ms since the epoch), within the window.
+    made: Vec<i64>,
+    /// When the limits tripped. While set, the window stops moving (what was
+    /// made before the hold keeps counting) and removals are held, until a
+    /// run that allows mass deletes, or until nothing is held any more.
+    tripped_ms: Option<i64>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Removals {
+    take: Window,
+    give: Window,
+}
+
+/// What a pass does with the removals it would make on one side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Verdict {
+    /// Make them; `record`: count them in the window (not when a run that
+    /// allows mass deletes released them: that covers them, and only them).
+    Go { record: bool },
+    /// Hold them, with why.
+    Held(String),
+}
+
+/// A duration as a phrase ("10 minutes").
+fn phrase(d: std::time::Duration) -> String {
+    match d.as_secs() {
+        s if s >= 120 && s % 60 == 0 => format!("{} minutes", s / 60),
+        s => format!("{s} s"),
+    }
 }
 
 /// The local state of a settings path: a regular file's bytes, nothing, or
@@ -589,6 +639,98 @@ impl Engine {
         )
     }
 
+    fn removals(&self) -> Result<Removals> {
+        self.with_index(|ix| {
+            Ok(ix
+                .get_meta(SETTINGS_REMOVALS)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default())
+        })
+    }
+
+    fn set_removals(&self, r: &Removals) -> Result<()> {
+        let s = serde_json::to_string(r).unwrap_or_default();
+        self.with_index(|ix| ix.set_meta(SETTINGS_REMOVALS, &s))
+    }
+
+    /// Judge the `n` removals a pass would make on `side`: the limits count
+    /// them together with the ones made within the window (on that side),
+    /// against `shared_now` (the bases with content at the start of the
+    /// pass) and every removal within the window (both sides: they were
+    /// shared files before). A side once held stays held, its window
+    /// standing still, until a run allows mass deletes (which covers what
+    /// is held then, and starts the count over) or nothing is held there.
+    fn judge_removals(&self, side: Side, n: usize, shared_now: usize) -> Result<Verdict> {
+        let now = vaultfs::now_ms();
+        let window = self.inner.cfg.settings_removal_window;
+        let since = now - window.as_millis() as i64;
+        let mut all = self.removals()?;
+        let before = serde_json::to_string(&all).unwrap_or_default();
+        for w in [&mut all.take, &mut all.give] {
+            if w.tripped_ms.is_none() {
+                w.made.retain(|t| *t > since);
+            }
+        }
+        let shared = shared_now + all.take.made.len() + all.give.made.len();
+        let w = match side {
+            Side::Take => &mut all.take,
+            Side::Give => &mut all.give,
+        };
+        let recent = w.made.len();
+        let count = recent + n;
+        let verdict = if n == 0 || !mass_change(count, shared) {
+            // Within the limits, or nothing to hold: no hold (any more).
+            w.tripped_ms = None;
+            Verdict::Go { record: true }
+        } else if self.inner.cfg.allow_mass_delete {
+            *w = Window::default();
+            Verdict::Go { record: false }
+        } else {
+            let frozen = w.tripped_ms.is_some();
+            w.tripped_ms.get_or_insert(now);
+            let what = match side {
+                Side::Take => "settings file(s) deleted on the server",
+                Side::Give => "shared file(s) missing here",
+            };
+            let made = match side {
+                Side::Take => "removed here",
+                Side::Give => "deletions pushed",
+            };
+            Verdict::Held(if recent == 0 {
+                match side {
+                    Side::Take => format!("{n} of {shared} settings files deleted on the server at once"),
+                    Side::Give => format!("{n} of {shared} shared files missing here at once"),
+                }
+            } else if frozen {
+                format!("{n} {what}; {count} of {shared} with the {recent} {made} before the hold began")
+            } else {
+                format!(
+                    "{n} {what}; {count} of {shared} with the {recent} {made} in the last {}",
+                    phrase(window)
+                )
+            })
+        };
+        if serde_json::to_string(&all).unwrap_or_default() != before {
+            self.set_removals(&all)?;
+        }
+        Ok(verdict)
+    }
+
+    /// Count `made` removals on `side` into the window.
+    fn record_removals(&self, side: Side, made: u64) -> Result<()> {
+        if made == 0 {
+            return Ok(());
+        }
+        let now = vaultfs::now_ms();
+        let mut all = self.removals()?;
+        let w = match side {
+            Side::Take => &mut all.take,
+            Side::Give => &mut all.give,
+        };
+        w.made.extend(std::iter::repeat_n(now, made as usize));
+        self.set_removals(&all)
+    }
+
     /// One pass: take, then give when `giving` says so. `Ok(true)`: some
     /// file is to be tried again.
     async fn settings_pass(&self, giving: Giving) -> Result<bool> {
@@ -793,35 +935,35 @@ impl Engine {
                 && std::fs::symlink_metadata(root.join(&w.path)).is_ok_and(|m| m.is_file())
         };
         let n = work.iter().filter(|w| removing(w)).count();
-        if n > 0 {
-            let held = if self.removals_wait_for_fetch()? {
-                Some((
-                    "removal-held-fetch",
-                    format!("{n} settings file(s) deleted on the server; not removed here until the full fetch of the server completes"),
-                ))
-            } else if mass_change(n, shared) && !self.inner.cfg.allow_mass_delete {
-                Some((
-                    "removal-held-many",
-                    format!("{n} of {shared} settings files deleted on the server at once; not removing them here (allow mass deletes if this is intended: lsync sync --allow-mass-delete)"),
-                ))
-            } else {
-                None
-            };
-            if let Some((key, msg)) = held {
+        let mut record = false;
+        if self.removals_wait_for_fetch()? {
+            if n > 0 {
+                let msg = format!("{n} settings file(s) deleted on the server; not removed here until the full fetch of the server completes");
                 warn!("settings: {msg}");
-                if key == "removal-held-fetch" {
-                    self.inner.settings_wait_fetch.store(true, Ordering::SeqCst);
-                }
+                self.inner.settings_wait_fetch.store(true, Ordering::SeqCst);
                 let (held, rest): (Vec<Work>, Vec<Work>) = work.into_iter().partition(|w| removing(w));
                 for w in &held {
-                    self.settings_skip(&w.path, key);
+                    self.settings_skip(&w.path, "removal-held-fetch");
                 }
                 work = rest;
+            }
+        } else {
+            match self.judge_removals(Side::Take, n, shared)? {
+                Verdict::Go { record: r } => record = r,
+                Verdict::Held(why) => {
+                    warn!("settings: {why}; not removing them here (allow mass deletes if this is intended: lsync sync --allow-mass-delete)");
+                    let (held, rest): (Vec<Work>, Vec<Work>) = work.into_iter().partition(|w| removing(w));
+                    for w in &held {
+                        self.settings_skip(&w.path, "removal-held-many");
+                    }
+                    work = rest;
+                }
             }
         }
         if work.is_empty() {
             return Ok(false);
         }
+        let removed_before = self.inner.settings_pass.lock().unwrap().removed;
 
         // The remote contents: from the base when the revision is the
         // base's (the plugin list), else fetched.
@@ -858,7 +1000,7 @@ impl Engine {
         }
         drop(chunks);
         let this = self.clone();
-        tokio::task::spawn_blocking(move || -> Result<bool> {
+        let result = tokio::task::spawn_blocking(move || -> Result<bool> {
             let mut retry = false;
             for (w, content) in ready {
                 match content {
@@ -875,7 +1017,14 @@ impl Engine {
             Ok(retry)
         })
         .await
-        .map_err(EngineError::other)?
+        .map_err(EngineError::other)?;
+        // Whatever was removed counts into the window, even when a later
+        // file failed.
+        if record {
+            let removed = self.inner.settings_pass.lock().unwrap().removed - removed_before;
+            self.record_removals(Side::Take, removed)?;
+        }
+        result
     }
 
     /// Apply one file. `Ok(true)`: to be tried again.
@@ -1423,6 +1572,10 @@ impl Engine {
             });
         }
         if plans.is_empty() {
+            if !publish {
+                // No deletion to hold here any more: a hold is over.
+                self.judge_removals(Side::Give, 0, shared)?;
+            }
             return Ok(retry);
         }
 
@@ -1512,33 +1665,56 @@ impl Engine {
             false
         });
 
-        // Deletions: none when `.obsidian/` itself is gone, none when many go
-        // at once (counted against the shared files at the start of the
-        // pass), unless mass deletes are allowed for this run.
+        // Deletions: none when `.obsidian/` itself is gone, none when too
+        // many go within the window (counted with the deletions pushed in
+        // it, against the shared files), unless mass deletes are allowed for
+        // this run. `publish` never deletes.
         let deletions = plans.iter().filter(|p| p.action == Give::Delete).count();
-        if deletions > 0 {
-            let why = if !root.join(CONFIG_DIR).is_dir() {
-                Some(format!("deletion held: {CONFIG_DIR}/ is missing here"))
-            } else if mass_change(deletions, shared) && !self.inner.cfg.allow_mass_delete {
-                Some(format!(
-                    "deletion held: {deletions} of {shared} shared files missing here at once (allow mass deletes if this is intended: lsync sync --allow-mass-delete)"
-                ))
-            } else {
-                None
-            };
-            if let Some(why) = why {
-                warn!("settings: {deletions} deletion(s) not pushed: {why}");
-                for p in plans.iter().filter(|p| p.action == Give::Delete) {
-                    self.settings_not_pushed(&p.path, &why);
+        let mut record = false;
+        let why = if publish {
+            None
+        } else if deletions > 0 && !root.join(CONFIG_DIR).is_dir() {
+            Some(format!("deletion held: {CONFIG_DIR}/ is missing here"))
+        } else {
+            match self.judge_removals(Side::Give, deletions, shared)? {
+                Verdict::Go { record: r } => {
+                    record = r;
+                    None
                 }
-                plans.retain(|p| p.action != Give::Delete);
+                Verdict::Held(why) => Some(format!(
+                    "deletion held: {why} (allow mass deletes if this is intended: lsync sync --allow-mass-delete)"
+                )),
             }
+        };
+        if let Some(why) = why {
+            warn!("settings: {deletions} deletion(s) not pushed: {why}");
+            for p in plans.iter().filter(|p| p.action == Give::Delete) {
+                self.settings_not_pushed(&p.path, &why);
+            }
+            plans.retain(|p| p.action != Give::Delete);
         }
 
+        let deleted_before = self.inner.settings_pass.lock().unwrap().deleted;
+        let mut failed = None;
         for p in plans {
-            retry |= self.settings_push_one(p, publish, dry_run).await?;
+            match self.settings_push_one(p, publish, dry_run).await {
+                Ok(r) => retry |= r,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
         }
-        Ok(retry)
+        // Whatever was deleted counts into the window, even when a later
+        // push failed.
+        if record {
+            let deleted = self.inner.settings_pass.lock().unwrap().deleted - deleted_before;
+            self.record_removals(Side::Give, deleted)?;
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(retry),
+        }
     }
 
     /// Push one planned file: against the revision read, never onto open

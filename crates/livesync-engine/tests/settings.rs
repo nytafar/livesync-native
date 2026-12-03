@@ -548,6 +548,133 @@ async fn many_removals_at_once_are_held_until_allowed() {
     assert_eq!(env.kept().len(), 12);
 }
 
+/// The files of `paths` still here.
+fn here(env: &Env, paths: impl IntoIterator<Item = String>) -> usize {
+    paths.into_iter().filter(|p| env.vault().join(p).exists()).count()
+}
+
+#[tokio::test]
+async fn removals_that_trickle_in_one_per_pass_are_held_once_too_many() {
+    // A folder deleted on a plugin device arrives one document at a time,
+    // a pass each: the limits count over a window, not per pass.
+    let env = Env::new().await;
+    let snip = |i: usize| format!(".obsidian/snippets/s{i:02}.css");
+    for i in 0..60 {
+        env.put_hidden(&snip(i), b"s\n");
+    }
+    let t = || Some(table(None, &[], &[]));
+    env.engine(t()).pull_once().await.unwrap();
+    // Ten passes, one deletion each: removed (ten within the window).
+    for i in 0..10 {
+        env.delete_hidden(&snip(i));
+        let e = env.engine(t());
+        e.pull_once().await.unwrap();
+        assert_eq!(e.settings_report().removed, 1, "pass {i}: {:?}", e.settings_report());
+    }
+    // The eleventh trips the hold, and it stays: later ones are held too,
+    // across engines (the count is kept in the vault's state).
+    for i in 10..14 {
+        env.delete_hidden(&snip(i));
+        let e = env.engine(t());
+        e.pull_once().await.unwrap();
+        let r = e.settings_report();
+        assert_eq!(r.removed, 0, "pass {i}: {r:?}");
+        assert_eq!(
+            r.skipped.get("removal-held-many").map(|p| p.len()),
+            Some(i - 9),
+            "pass {i}: {r:?}"
+        );
+    }
+    assert_eq!(here(&env, (10..14).map(snip)), 4);
+    // Released as ever: what is held then goes, and the count starts over.
+    let e = env.engine_with(t(), |c| c.allow_mass_delete = true);
+    e.pull_once().await.unwrap();
+    assert_eq!(e.settings_report().removed, 4, "{:?}", e.settings_report());
+    drop(e);
+    // The release does not carry over: a new trickle trips again at the eleventh.
+    for i in 14..25 {
+        env.delete_hidden(&snip(i));
+        let e = env.engine(t());
+        e.pull_once().await.unwrap();
+        let held = e.settings_report().skipped.contains_key("removal-held-many");
+        assert_eq!(held, i == 24, "pass {i}: {:?}", e.settings_report());
+    }
+    assert_eq!(here(&env, (14..25).map(snip)), 1);
+}
+
+#[tokio::test]
+async fn the_removal_window_rolls_until_a_hold_and_then_stands_still() {
+    let env = Env::new().await;
+    let snip = |i: usize| format!(".obsidian/snippets/s{i:02}.css");
+    for i in 0..40 {
+        env.put_hidden(&snip(i), b"s\n");
+    }
+    let window = Duration::from_millis(1500);
+    let t = || Some(table(None, &[], &[]));
+    let engine = || env.engine_with(t(), |c| c.settings_removal_window = window);
+    engine().pull_once().await.unwrap();
+    let pass = |from: usize, to: usize| {
+        for i in from..to {
+            env.delete_hidden(&snip(i));
+        }
+        async {
+            let e = engine();
+            e.pull_once().await.unwrap();
+            e.settings_report()
+        }
+    };
+    // Eight now, eight once the window has passed: neither is too many.
+    assert_eq!(pass(0, 8).await.removed, 8);
+    tokio::time::sleep(window + Duration::from_millis(200)).await;
+    assert_eq!(pass(8, 16).await.removed, 8);
+    // Three more within the window: eleven, held.
+    let r = pass(16, 19).await;
+    assert_eq!(r.removed, 0, "{r:?}");
+    // Once held, the window stands still: one more after it would have
+    // passed is held too, with the ones before.
+    tokio::time::sleep(window + Duration::from_millis(200)).await;
+    let r = pass(19, 20).await;
+    assert_eq!(r.removed, 0, "{r:?}");
+    assert_eq!(r.skipped.get("removal-held-many").map(|p| p.len()), Some(4), "{r:?}");
+    // Put back on the server (all but one): what is left is no mass removal.
+    for i in 16..19 {
+        env.put_hidden(&snip(i), b"s\n");
+    }
+    let r = pass(0, 0).await;
+    assert_eq!(r.removed, 1, "{r:?}");
+}
+
+#[tokio::test]
+async fn deletions_that_trickle_out_one_per_pass_are_held_once_too_many() {
+    let env = Env::new().await;
+    let snip = |i: usize| format!(".obsidian/snippets/s{i:02}.css");
+    for i in 0..30 {
+        env.put_hidden(&snip(i), b"s\n");
+    }
+    env.engine(share()).sync_once().await.unwrap();
+    let gone = |i: usize| env.mock.doc(&id(&snip(i))).unwrap()["deleted"] == true;
+    for i in 0..13 {
+        std::fs::remove_file(env.vault().join(snip(i))).unwrap();
+        let e = env.engine(share());
+        e.sync_once().await.unwrap();
+        let r = e.settings_report();
+        assert_eq!(r.deleted, u64::from(i < 10), "pass {i}: {r:?}");
+        if i >= 10 {
+            assert!(
+                r.not_pushed
+                    .iter()
+                    .any(|(k, p)| k.starts_with("deletion held: ") && p.len() == i - 9),
+                "pass {i}: {r:?}"
+            );
+        }
+    }
+    assert!((0..10).all(gone) && !(10..13).any(gone));
+    let e = env.engine_with(share(), |c| c.allow_mass_delete = true);
+    e.sync_once().await.unwrap();
+    assert_eq!(e.settings_report().deleted, 3);
+    assert!((10..13).all(gone));
+}
+
 #[tokio::test]
 async fn a_document_this_device_cannot_read_is_neither_taken_removed_nor_pushed() {
     const PASS: &str = "settings test passphrase";

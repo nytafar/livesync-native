@@ -748,7 +748,7 @@ fn print_details(r: &livesync_engine::settings::SettingsReport, pad: &str) {
             "cannot-be-read" => "the server's document cannot be read here (kept as it is)",
             "removal-held-fetch" => "deleted on the server; removal held until the full fetch completes",
             "removal-held-many" => {
-                "deleted on the server, too many at once; removal held (allow mass deletes if this is intended: lsync sync --allow-mass-delete)"
+                "deleted on the server, too many within 10 minutes; removal held until allowed (allow mass deletes if this is intended: lsync sync --allow-mass-delete)"
             }
             other => other,
         };

@@ -288,6 +288,11 @@ pub struct EngineConfig {
     /// The longest the daemon holds deletions while new ones keep coming
     /// (a trickle never ends the hold above); then they are judged anyway.
     pub delete_hold_max: Duration,
+    /// Settings sync counts the files it removes here and the deletions it
+    /// pushes over this rolling window (default 10 minutes): a folder deleted
+    /// elsewhere arrives one document at a time, so the limits that hold a
+    /// mass removal cannot count one pass alone.
+    pub settings_removal_window: Duration,
     /// Asked before any pass that could delete remote documents (a seam for
     /// the front-end, e.g. Android's "all files access" check). `None`: no
     /// check beyond the engine's own.
@@ -467,6 +472,7 @@ impl EngineConfig {
             allow_mass_delete: false,
             delete_hold: Duration::from_secs(10),
             delete_hold_max: Duration::from_secs(120),
+            settings_removal_window: Duration::from_secs(10 * 60),
             access_check: None,
             vault_flock: true,
             passphrase: None,
