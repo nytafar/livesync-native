@@ -989,6 +989,57 @@ async fn a_file_that_went_missing_while_not_shared_is_never_deleted_remotely() {
     }
 }
 
+#[tokio::test]
+async fn a_remote_version_not_taken_here_is_one_reported_skip_not_a_retry() {
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/app.json", &json!({"theme": "dark"}));
+    let e = env.engine_with(share(), |c| c.max_size_mb = Some(1));
+    e.sync_once().await.unwrap();
+    drop(e);
+    // Over the size limit on the server, and changed here.
+    let big = json!({"theme": "dark", "pad": "x".repeat(2 << 20)});
+    env.put_hidden_json(".obsidian/app.json", &big);
+    std::thread::sleep(Duration::from_millis(20));
+    env.write(".obsidian/app.json", &pretty(&json!({"theme": "light"})));
+    let e = env.engine_with(share(), |c| c.max_size_mb = Some(1));
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert!(
+        r.not_pushed
+            .contains_key("the server's version is not taken here (over the size limit)"),
+        "{r:?}"
+    );
+    assert!(!e.settings_pass_owed(), "a pass is owed again: {r:?}");
+    assert_eq!(env.json(".obsidian/app.json"), json!({"theme": "light"}));
+}
+
+#[tokio::test]
+async fn files_differing_only_in_case_are_reported_not_retried() {
+    let env = Env::new().await;
+    env.put_hidden_json(".obsidian/app.json", &json!({}));
+    env.write(".obsidian/snippets/Wide.css", "a {}\n");
+    env.write(".obsidian/snippets/wide.css", "b {}\n");
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    let r = e.settings_report();
+    assert_eq!(r.pushed, 0, "{r:?}");
+    let why: Vec<&String> = r
+        .not_pushed
+        .iter()
+        .filter(|(w, _)| w.contains("differs only in case"))
+        .flat_map(|(_, p)| p)
+        .collect();
+    assert_eq!(why.len(), 2, "{r:?}");
+    assert!(!e.settings_pass_owed(), "a pass is owed again: {r:?}");
+    assert!(env.mock.doc(&id(".obsidian/snippets/wide.css")).is_none());
+    drop(e);
+    // One goes: the other is pushed.
+    std::fs::remove_file(env.vault().join(".obsidian/snippets/Wide.css")).unwrap();
+    let e = env.engine(share());
+    e.sync_once().await.unwrap();
+    assert_eq!(e.settings_report().pushed, 1, "{:?}", e.settings_report());
+}
+
 fn no_doc_writes(m: &Mock) -> bool {
     m.writes().iter().all(|(_, p)| p.contains("/_local/"))
 }

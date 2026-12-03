@@ -41,6 +41,21 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use tracing::{debug, info, warn};
 
+/// A take-step skip reason as a phrase.
+fn skip_label(why: &str) -> &str {
+    match why {
+        "too-large" => "over the size limit",
+        "symlink" => "a symlink here",
+        "not-a-file" => "not a regular file here",
+        "never-synced" => "never synced",
+        "off" => "off here",
+        "cannot-be-read" => "it cannot be read",
+        "not-a-plugin-list" => "not a list of plugin IDs",
+        "unsafe-path" => "an unsafe path",
+        other => other,
+    }
+}
+
 /// Why a file is not pushed onto the server's document.
 pub const OPEN_CONFLICTS: &str = "open conflicts on the remote";
 
@@ -1059,12 +1074,38 @@ impl Engine {
                 "settings: {rel:?}: not a settings path; not replaced"
             )));
         }
-        let dir = self.inner.state_dir.join(KEPT_DIR).join(vaultfs::now_ms().to_string());
-        let p = dir.join(rel);
-        let res = p
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::write(&p, content));
+        // One folder per copy, never one another copy is in: two copies in
+        // the same millisecond (a pass removing several files) get `<ms>`
+        // and `<ms>-1`, and nothing overwrites a kept copy.
+        let root = self.inner.state_dir.join(KEPT_DIR);
+        let ms = vaultfs::now_ms();
+        let mut res = std::fs::create_dir_all(&root);
+        let mut dir = root.join(ms.to_string());
+        let mut p = dir.join(rel);
+        if res.is_ok() {
+            for n in 0u32.. {
+                dir = root.join(if n == 0 { ms.to_string() } else { format!("{ms}-{n}") });
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => continue,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            p = dir.join(rel);
+            if res.is_ok() {
+                res = p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| {
+                    use std::io::Write as _;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&p)
+                        .and_then(|mut f| f.write_all(content))
+                });
+            }
+        }
         match res {
             Ok(()) => {
                 warn!(
@@ -1081,6 +1122,12 @@ impl Engine {
                 dir.display()
             ))),
         }
+    }
+
+    /// Tests only: whether a settings pass is owed (the next sync runs one).
+    #[doc(hidden)]
+    pub fn settings_pass_owed(&self) -> bool {
+        self.inner.settings_owed.load(Ordering::SeqCst)
     }
 
     /// Why this session may not push settings now, if it may not: a
@@ -1205,6 +1252,41 @@ impl Engine {
         let max = self.inner.runtime.lock().unwrap().max_size_bytes;
         let mut retry = false;
         let mut plans: Vec<Plan> = Vec::new();
+        // What the take step of this pass left alone, and why: such a path
+        // waits for that to change, not for another pass.
+        let not_taken: HashMap<String, String> = {
+            let pass = self.inner.settings_pass.lock().unwrap();
+            pass.skipped
+                .iter()
+                .flat_map(|(why, paths)| paths.iter().map(move |p| (p.clone(), why.clone())))
+                .collect()
+        };
+        // Files here whose names differ only in case, on a database that
+        // does not tell them apart (one document for both): neither is
+        // pushed, once, until one goes.
+        let mut by_id: HashMap<String, Vec<&String>> = HashMap::new();
+        if ci {
+            for path in &paths {
+                by_id
+                    .entry(livesync_model::hidden::hidden_doc_id(path, true))
+                    .or_default()
+                    .push(path);
+            }
+        }
+        let collides = |path: &String| -> Option<String> {
+            let same = by_id.get(&livesync_model::hidden::hidden_doc_id(path, true))?;
+            (same.len() > 1).then(|| {
+                let others: Vec<&str> = same
+                    .iter()
+                    .filter(|p| p.as_str() != path.as_str())
+                    .map(|p| p.as_str())
+                    .collect();
+                format!(
+                    "another file here differs only in case ({}), and the database holds one document for both",
+                    others.join(", ")
+                )
+            })
+        };
         for path in &paths {
             let Some(item) = item_of(path) else { continue };
             if never_synced(path).is_some() || table.mode_of(&item) != Mode::Share {
@@ -1219,6 +1301,11 @@ impl Engine {
             }
             if symlink_on_path(root, path) {
                 self.settings_not_pushed(path, "a symlink here");
+                continue;
+            }
+            if let Some(why) = collides(path) {
+                warn!("settings: {path}: {why}; not pushed");
+                self.settings_not_pushed(path, &why);
                 continue;
             }
             let local = match read_local(root, path) {
@@ -1293,8 +1380,19 @@ impl Engine {
                     // pushed over it (it may be what the deletion removed).
                     (Some(d), None) if d.deleted => RemoteDoc::Deleted { seen_ms: i64::MAX },
                     (Some(_), _) => {
-                        retry = true;
-                        self.settings_not_pushed(path, "the remote changed; taken first");
+                        // Taken first, at the next pass; unless this pass's
+                        // take left it alone for a reason another pass does
+                        // not change (over the size limit, a symlink, ...).
+                        match not_taken.get(path) {
+                            Some(why) => self.settings_not_pushed(
+                                path,
+                                &format!("the server's version is not taken here ({})", skip_label(why)),
+                            ),
+                            None => {
+                                retry = true;
+                                self.settings_not_pushed(path, "the remote changed; taken first");
+                            }
+                        }
                         continue;
                     }
                 };
@@ -1642,5 +1740,21 @@ mod tests {
         assert!(!d.path().join("x.txt").exists() && !d.path().join("state/x.txt").exists());
         e.keep_copy(".obsidian/app.json", b"a", "test").unwrap();
         assert_eq!(e.settings_report().kept.len(), 1);
+    }
+
+    #[test]
+    fn kept_copies_made_at_once_never_overwrite_each_other() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        for i in 0..50 {
+            e.keep_copy(".obsidian/app.json", format!("{i}").as_bytes(), "test")
+                .unwrap();
+        }
+        let kept = e.settings_report().kept;
+        let distinct: std::collections::BTreeSet<&String> = kept.iter().collect();
+        assert_eq!(distinct.len(), 50, "{kept:?}");
+        for (i, p) in kept.iter().enumerate() {
+            assert_eq!(std::fs::read_to_string(p).unwrap(), format!("{i}"), "{p}");
+        }
     }
 }
