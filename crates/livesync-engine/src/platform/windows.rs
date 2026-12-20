@@ -260,26 +260,82 @@ pub fn local_timestamp() -> String {
 }
 
 /// Whether this process may create files and folders in the folder `p`
-/// (what `access(W_OK | X_OK)` asks on Unix): the folder is opened for
-/// exactly that, against its ACL, and nothing is created.
+/// (what `access(W_OK | X_OK)` asks on Unix), as its ACL says to this
+/// user's token (`AccessCheck`); nothing is created. Not by opening the
+/// folder for that: a folder opens only with backup semantics, which an
+/// administrator whose restore privilege is on gets through whatever the
+/// ACL says, while lsync's own writes, without them, are refused.
 pub fn can_write_dir(p: &Path) -> io::Result<()> {
     let w = wide(verbatim(p)?);
-    // SAFETY: a valid path; the handle is closed at once.
-    let h = unsafe {
-        FS::CreateFileW(
+    let mut sd: S::PSECURITY_DESCRIPTOR = null_mut();
+    let info = S::OWNER_SECURITY_INFORMATION | S::GROUP_SECURITY_INFORMATION | S::DACL_SECURITY_INFORMATION;
+    // SAFETY: a valid path; `sd` is LocalFree'd below.
+    let rc = unsafe {
+        A::GetNamedSecurityInfoW(
             w.as_ptr(),
-            FS::FILE_ADD_FILE | FS::FILE_ADD_SUBDIRECTORY | FS::FILE_TRAVERSE,
-            FS::FILE_SHARE_READ | FS::FILE_SHARE_WRITE | FS::FILE_SHARE_DELETE,
-            null(),
-            FS::OPEN_EXISTING,
-            FS::FILE_FLAG_BACKUP_SEMANTICS,
+            A::SE_FILE_OBJECT,
+            info,
             null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
         )
     };
-    if h == F::INVALID_HANDLE_VALUE {
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    struct Free(S::PSECURITY_DESCRIPTOR);
+    impl Drop for Free {
+        fn drop(&mut self) {
+            unsafe { F::LocalFree(self.0 as _) };
+        }
+    }
+    let _free = Free(sd);
+    // AccessCheck wants an impersonation token: this process's, duplicated.
+    let mut token = null_mut();
+    // SAFETY: out-pointer; the handle is owned below.
+    if unsafe { T::OpenProcessToken(T::GetCurrentProcess(), S::TOKEN_QUERY | S::TOKEN_DUPLICATE, &mut token) } == 0 {
         return Err(last_error());
     }
-    unsafe { F::CloseHandle(h) };
+    // SAFETY: a fresh handle we own.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut imp = null_mut();
+    // SAFETY: a valid token; out-pointer.
+    if unsafe { S::DuplicateToken(token.as_raw_handle(), S::SecurityImpersonation, &mut imp) } == 0 {
+        return Err(last_error());
+    }
+    // SAFETY: a fresh handle we own.
+    let imp = unsafe { OwnedHandle::from_raw_handle(imp) };
+    let mapping = S::GENERIC_MAPPING {
+        GenericRead: FS::FILE_GENERIC_READ,
+        GenericWrite: FS::FILE_GENERIC_WRITE,
+        GenericExecute: FS::FILE_GENERIC_EXECUTE,
+        GenericAll: FS::FILE_ALL_ACCESS,
+    };
+    // SAFETY: an all-zero PRIVILEGE_SET is valid; its size is given.
+    let mut privileges: S::PRIVILEGE_SET = unsafe { std::mem::zeroed() };
+    let mut privileges_len = std::mem::size_of::<S::PRIVILEGE_SET>() as u32;
+    let (mut granted, mut allowed) = (0u32, 0i32);
+    // SAFETY: a valid descriptor and token, and out-pointers of the right size.
+    let ok = unsafe {
+        S::AccessCheck(
+            sd,
+            imp.as_raw_handle(),
+            FS::FILE_ADD_FILE | FS::FILE_ADD_SUBDIRECTORY | FS::FILE_TRAVERSE,
+            &mapping,
+            &mut privileges,
+            &mut privileges_len,
+            &mut granted,
+            &mut allowed,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error());
+    }
+    if allowed == 0 {
+        return Err(io::Error::from_raw_os_error(F::ERROR_ACCESS_DENIED as i32));
+    }
     Ok(())
 }
 
@@ -959,6 +1015,27 @@ mod tests {
             "{}",
             from_canon.display()
         );
+    }
+
+    /// The folder's ACL decides, not this token's privileges: the same
+    /// answers for an administrator whose restore privilege is on (CI).
+    #[test]
+    fn whether_a_folder_can_be_written_is_its_acls_answer() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(can_write_dir(d.path()).is_ok());
+        let me = current_user().unwrap().to_string_sid();
+        let ro = d.path().join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        // Read and execute only, as `testutil::set_read_only` does.
+        set_dacl(&ro, &format!("D:P(A;OICI;0x1200a9;;;{me})"), true).unwrap();
+        let e = can_write_dir(&ro).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(5), "{e}");
+        // Files may be added, not folders: still not writable as lsync needs.
+        set_dacl(&ro, &format!("D:P(A;OICI;0x1200ab;;;{me})"), true).unwrap();
+        assert!(can_write_dir(&ro).is_err());
+        set_dacl(&ro, &format!("D:P(A;OICI;FA;;;{me})"), true).unwrap();
+        assert!(can_write_dir(&ro).is_ok());
+        assert!(can_write_dir(&d.path().join("missing")).is_err());
     }
 
     #[test]
