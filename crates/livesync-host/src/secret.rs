@@ -3,8 +3,8 @@
 //! An account names its secret with a reference, `STORE:KEY`:
 //!
 //! - `file:KEY`: the key in `secrets.toml` beside `lsync.toml` (mode 0600).
-//! - `keyring:KEY`: the system keyring, the macOS Keychain or the Secret
-//!   Service (see [`crate::keyring`]).
+//! - `keyring:KEY`: the system keyring, the macOS Keychain, the Windows
+//!   Credential Manager or the Secret Service (see [`crate::keyring`]).
 //! - `credential:NAME`: a systemd credential, the file `NAME` in
 //!   `$CREDENTIALS_DIRECTORY` (`LoadCredential=`, `LoadCredentialEncrypted=`).
 //!   Root can write one for the system service (`systemd-creds encrypt`
@@ -83,7 +83,7 @@ impl SecretRef {
     /// mistake must not come back in a message.
     pub fn parse(s: &str) -> Result<SecretRef, String> {
         const FORM: &str =
-            "secret must be STORE:KEY: file:KEY (secrets.toml), keyring:KEY (the macOS Keychain or the Secret Service), credential:NAME (systemd credentials) or env:VAR";
+            "secret must be STORE:KEY: file:KEY (secrets.toml), keyring:KEY (the macOS Keychain, the Windows Credential Manager or the Secret Service), credential:NAME (systemd credentials) or env:VAR";
         let Some((store, key)) = s.split_once(':') else {
             return Err(FORM.into());
         };

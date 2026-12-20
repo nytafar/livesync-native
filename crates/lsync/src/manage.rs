@@ -23,8 +23,9 @@ pub enum AccountCmd {
     Add {
         name: String,
         /// Where the password is: file:KEY (secrets.toml, the default,
-        /// file:NAME), keyring:KEY (the macOS Keychain or the Secret
-        /// Service), credential:NAME (systemd credentials) or env:VAR
+        /// file:NAME), keyring:KEY (the macOS Keychain, the Windows
+        /// Credential Manager or the Secret Service), credential:NAME
+        /// (systemd credentials) or env:VAR
         #[arg(long)]
         secret: Option<String>,
         /// Read the password from stdin instead of asking
