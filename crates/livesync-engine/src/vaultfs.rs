@@ -837,9 +837,13 @@ fn trash_if_matches_with(
 ///   with an error.
 /// - Afterwards the judged file must be in the Recycle Bin (its final path,
 ///   read through the handle, is under `$Recycle.Bin`); only then is it
-///   trashed. If the shell deleted it permanently after all, it is
-///   written back from the handle, which still reads it, and that is an
-///   error too.
+///   trashed.
+/// - If an atomic save replaced it in the few milliseconds the shell
+///   takes, the newer file went to the Recycle Bin instead: it is moved
+///   back (its `$I` record names the path and the time) and reported as
+///   diverged, as the other trashes do.
+/// - If the shell deleted it permanently after all, it is written back
+///   from the handle, which still reads it, and that is an error.
 /// - An edit through a handle opened before the move lands in the recycled
 ///   file and is handed back, as for the other trashes.
 #[cfg(windows)]
@@ -868,6 +872,7 @@ fn recycle_judged(
             "not moved to the Recycle Bin, where Windows would delete it permanently ({why}); it is left in place"
         )));
     }
+    let since = std::time::SystemTime::now();
     let moved = shell(target);
     let to = w::final_path(&f).filter(|p| in_recycle_bin(p));
     if let Some(to) = to {
@@ -883,6 +888,27 @@ fn recycle_judged(
         return Err(moved.err().unwrap_or_else(|| {
             io::Error::other("the shell reported it moved to the Recycle Bin, but it is still in place")
         }));
+    }
+    // A newer file took the name and went instead: put it back.
+    for r in w::recycled_since(target, since)? {
+        if ours.is_some() && crate::platform::path_file_id(&r.file) == ours {
+            continue;
+        }
+        let found = hash_bytes(&fs::read(&r.file)?);
+        if move_no_replace(&r.file, target).is_ok() {
+            let _ = fs::remove_file(&r.record);
+            tracing::warn!(
+                "{}: replaced while being moved to the Recycle Bin; the newer file was moved back",
+                target.display()
+            );
+        } else {
+            tracing::warn!(
+                "{}: replaced while being moved to the Recycle Bin, and taken again since; the newer file is kept in the Recycle Bin as {}",
+                target.display(),
+                r.file.display()
+            );
+        }
+        return Ok(RemoveOutcome::Diverged { found });
     }
     // Gone, and not to the Recycle Bin: deleted permanently. The handle
     // still reads it; put it back.
@@ -1467,6 +1493,49 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let drive = crate::platform::windows::volume_root(d.path()).unwrap();
         eprintln!("{}: {:?}", drive.display(), BinSettings::of(&drive));
+    }
+
+    /// Windows: an atomic save that lands between the last check and the
+    /// shell's move sends the newer file to the Recycle Bin; it comes back,
+    /// and nothing is trashed. Uses the Recycle Bin, and leaves it as it was.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_racing_the_recycle_bin_is_moved_back() {
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let d = tempfile::tempdir_in(base).unwrap();
+        let root = d.path();
+        if Trash::for_vault(TrashMode::System, root).is_err() {
+            eprintln!("skipped: no Recycle Bin for the test folder");
+            return;
+        }
+        let name = format!("lsync-race-test-{:08x}.md", rand::random::<u32>());
+        let target = root.join(&name);
+        let s = atomic_write(&target, b"synced", 0, &Expect::Absent).unwrap().state;
+        let f = File::open(&target).unwrap();
+        let ours = crate::platform::open_file_id(&f);
+        let since = std::time::SystemTime::now();
+        let save_then_recycle = |p: &Path| {
+            let tmp = p.with_extension("tmp");
+            fs::write(&tmp, b"newer edit").unwrap();
+            fs::rename(&tmp, p).unwrap();
+            crate::platform::windows::recycle(p)
+        };
+        let out = recycle_judged(root, &target, &s.hash, f, ours, &save_then_recycle).unwrap();
+        let left = crate::platform::windows::recycled_since(&target, since).unwrap();
+        for r in &left {
+            let _ = fs::remove_file(&r.file);
+            let _ = fs::remove_file(&r.record);
+        }
+        assert_eq!(
+            out,
+            RemoveOutcome::Diverged {
+                found: hash_bytes(b"newer edit")
+            }
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"newer edit");
+        assert!(left.is_empty(), "left in the Recycle Bin: {left:?}");
     }
 
     #[test]

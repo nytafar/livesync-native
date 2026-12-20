@@ -467,6 +467,86 @@ pub fn recycle(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A file in this user's Recycle Bin: `file` (`$R...`) and its record
+/// (`$I...`, which keeps where it came from and when).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recycled {
+    pub file: PathBuf,
+    pub record: PathBuf,
+    pub deleted: std::time::SystemTime,
+}
+
+/// What this user's Recycle Bin got from `original` at `since` or later,
+/// newest first.
+pub fn recycled_since(original: &Path, since: std::time::SystemTime) -> io::Result<Vec<Recycled>> {
+    let want = unverbatim(&std::path::absolute(original)?);
+    let bin = volume_root(&want)?
+        .join("$Recycle.Bin")
+        .join(current_user()?.to_string_sid());
+    let entries = match std::fs::read_dir(&bin) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    // The record's time is the shell's, to 100 ns; allow for clock steps.
+    let since = since - std::time::Duration::from_secs(2);
+    let mut found = Vec::new();
+    for e in entries {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(suffix) = name.strip_prefix("$I") else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(e.path()) else { continue };
+        let Some((deleted, from)) = parse_recycle_record(&bytes) else {
+            continue;
+        };
+        if deleted < since || !from.eq_ignore_ascii_case(&want.to_string_lossy()) {
+            continue;
+        }
+        let file = bin.join(format!("$R{suffix}"));
+        if file.exists() {
+            found.push(Recycled {
+                file,
+                record: e.path(),
+                deleted,
+            });
+        }
+    }
+    found.sort_by_key(|r| std::cmp::Reverse(r.deleted));
+    Ok(found)
+}
+
+/// A `$I` record: when it was deleted and the path it had. Version 1
+/// (Vista to 8.1) keeps the path in 260 characters, version 2 (Windows
+/// 10 on) with its length: version, size, FILETIME, then the path.
+fn parse_recycle_record(b: &[u8]) -> Option<(std::time::SystemTime, String)> {
+    let u64_at = |i: usize| Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?));
+    let utf16 = |bytes: &[u8]| {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let n = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        String::from_utf16(&units[..n]).ok()
+    };
+    let path = match u64_at(0)? {
+        1 => utf16(b.get(24..24 + 520)?)?,
+        2 => {
+            let n = u32::from_le_bytes(b.get(24..28)?.try_into().ok()?) as usize;
+            utf16(b.get(28..28 + 2 * n)?)?
+        }
+        _ => return None,
+    };
+    // FILETIME: 100 ns since 1601.
+    let ft = u64_at(16)?;
+    let unix_100ns = ft.checked_sub(116_444_736_000_000_000)?;
+    let deleted = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(unix_100ns.checked_mul(100)?);
+    Some((deleted, path))
+}
+
 /// Where the open file `f` is now (`GetFinalPathNameByHandleW`).
 pub fn final_path(f: &File) -> Option<PathBuf> {
     let mut buf = vec![0u16; 1024];
@@ -856,6 +936,31 @@ mod tests {
             "{}",
             from_canon.display()
         );
+    }
+
+    #[test]
+    fn recycle_records_of_both_versions_are_read() {
+        let path = r"C:\Users\me\Notes\a b.md";
+        let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let ft: u64 = 116_444_736_000_000_000 + 1_700_000_000 * 10_000_000;
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let mut v2 = Vec::new();
+        v2.extend(2u64.to_le_bytes());
+        v2.extend(42u64.to_le_bytes());
+        v2.extend(ft.to_le_bytes());
+        v2.extend((units.len() as u32).to_le_bytes());
+        v2.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(parse_recycle_record(&v2), Some((when, path.to_string())));
+        let mut v1 = Vec::new();
+        v1.extend(1u64.to_le_bytes());
+        v1.extend(42u64.to_le_bytes());
+        v1.extend(ft.to_le_bytes());
+        let mut fixed = units.clone();
+        fixed.resize(260, 0);
+        v1.extend(fixed.iter().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(parse_recycle_record(&v1), Some((when, path.to_string())));
+        assert_eq!(parse_recycle_record(&v2[..30]), None, "cut short");
+        assert_eq!(parse_recycle_record(&[0; 40]), None, "no version");
     }
 
     #[test]
