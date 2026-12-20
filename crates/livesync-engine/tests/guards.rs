@@ -335,8 +335,13 @@ async fn an_unreadable_dot_folder_refuses_by_name_without_blaming_the_plugin() {
         std::fs::create_dir_all(s.join("plugins/obsidian-livesync")).unwrap();
     }
     livesync_engine::platform::testutil::set_unreadable(&s);
-    // Root reads anything; the check is moot there.
-    let blocked = std::fs::read_dir(&s).is_err();
+    // Root reads anything, and so does an administrator whose backup
+    // privilege is on (CI runners) when looking a path up: the check is moot
+    // there. The guard looks up the plugin folder, so that decides.
+    let blocked = matches!(
+        std::fs::metadata(s.join("plugins/obsidian-livesync")),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound
+    );
     let r = env.engine_with(|_| {}).sync_once().await.map(|_| ());
     livesync_engine::platform::testutil::set_normal(&s);
     if !blocked {

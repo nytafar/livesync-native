@@ -205,6 +205,15 @@ pub mod testutil {
     /// Nobody, not even the owner, may read or list `p` (mode 000; Windows:
     /// a protected DACL that denies the user everything; the owner can
     /// still change it back).
+    ///
+    /// Windows: a folder is also held open, sharing nothing, until
+    /// [`set_normal`] ([`hold_folder`]). An administrator whose backup
+    /// privilege is on (as on CI runners) lists any folder whatever its
+    /// DACL, since `FindFirstFileExW`, which `read_dir` is, opens it with
+    /// backup intent; no privilege gets past a sharing violation, which is
+    /// what a backup tool or a virus scanner holding a folder looks like.
+    /// The DACL is checked first, so everyone else still meets "access is
+    /// denied".
     pub fn set_unreadable(p: &Path) {
         #[cfg(unix)]
         {
@@ -214,9 +223,46 @@ pub mod testutil {
         #[cfg(windows)]
         {
             let me = super::windows::current_user().unwrap().to_string_sid();
-            super::windows::set_dacl(p, &format!("D:P(D;OICI;FA;;;{me})"), true).unwrap();
+            if !p.is_dir() {
+                super::windows::set_dacl(p, &format!("D:P(D;OICI;FA;;;{me})"), true).unwrap();
+                return;
+            }
+            // What it holds: denied everything (inherited). The folder: denied
+            // everything but DELETE, SYNCHRONIZE and FILE_READ_ATTRIBUTES,
+            // which are granted, so that it can be held below.
+            super::windows::set_dacl(
+                p,
+                &format!("D:P(D;OICIIO;FA;;;{me})(D;;0xe017f;;;{me})(A;;0x110080;;;{me})"),
+                true,
+            )
+            .unwrap();
+            held_open().insert(p.to_path_buf(), hold_folder(p).unwrap());
         }
     }
+
+    /// `dir` opened for DELETE alone, sharing nothing: until the handle is
+    /// closed, every other open for reading (a listing too) fails with a
+    /// sharing violation, whatever the caller's privileges.
+    #[cfg(windows)]
+    pub fn hold_folder(dir: &Path) -> io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .access_mode(0x0001_0000)
+            .share_mode(0)
+            // FILE_FLAG_BACKUP_SEMANTICS: a folder opens only so.
+            .custom_flags(0x0200_0000)
+            .open(dir)
+    }
+
+    /// The folders [`set_unreadable`] holds open (Windows).
+    #[cfg(windows)]
+    fn held_open() -> std::sync::MutexGuard<'static, HeldOpen> {
+        static HELD: std::sync::LazyLock<std::sync::Mutex<HeldOpen>> = std::sync::LazyLock::new(Default::default);
+        HELD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(windows)]
+    type HeldOpen = std::collections::HashMap<std::path::PathBuf, std::fs::File>;
 
     /// The owner may read and list `p` but not change what it holds (mode
     /// 0555; Windows: read and execute only).
@@ -245,6 +291,7 @@ pub mod testutil {
         }
         #[cfg(windows)]
         {
+            held_open().remove(p);
             let me = super::windows::current_user().unwrap().to_string_sid();
             let _ = super::windows::set_dacl(p, &format!("D:(A;OICI;FA;;;{me})"), false);
         }
@@ -354,5 +401,36 @@ pub mod testutil {
             let a = super::windows::access_of(p).unwrap();
             a.owner_is_me && a.others.is_empty()
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::testutil::*;
+
+    /// What CI depends on: a held folder cannot be listed, also where its
+    /// DACL lets the caller list it (as backup privilege would).
+    #[test]
+    fn a_held_folder_cannot_be_listed_whatever_its_dacl() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("n.md"), b"x").unwrap();
+        let held = hold_folder(d.path()).unwrap();
+        let e = std::fs::read_dir(d.path()).expect_err("listed while held");
+        assert_eq!(e.raw_os_error(), Some(32), "{e}"); // ERROR_SHARING_VIOLATION
+        drop(held);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_folder_and_what_it_holds_come_back() {
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("n.md"), b"x").unwrap();
+        set_unreadable(&sub);
+        assert!(std::fs::read_dir(&sub).is_err());
+        assert!(std::fs::read(sub.join("n.md")).is_err());
+        set_normal(&sub);
+        assert_eq!(std::fs::read(sub.join("n.md")).unwrap(), b"x");
     }
 }
