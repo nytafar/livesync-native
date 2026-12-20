@@ -7,7 +7,7 @@ Self-hosted LiveSync syncs Obsidian vaults through your own CouchDB, but only wh
 lsync is a small sync engine in Rust that talks to the same database, wire-compatible with the plugin. It runs on its own as a service and keeps plain folders in sync: a laptop's vault, a server's notes folder that agents and scripts write to, or a phone's vault. Obsidian opens such a folder as an ordinary vault, with the LiveSync plugin turned off on that device. The desktop plugin and the official CLI keep working against the same database.
 
 - **One binary, three roles:** the service (`lsync serve`, every vault in one process), the CLI for people and scripts, and a stand-in for the official LiveSync CLI.
-- **Linux, macOS and Termux;** the [Android app](#android-app) shares the engine.
+- **Linux, macOS, [Windows](#windows) and Termux;** the [Android app](#android-app) shares the engine.
 - **Small and fast:** a first sync of 2,200 files in 21 s with 96 MB of memory, and a 2.2 MB index instead of a replica (see [How it compares](#how-it-compares)).
 - **Fails closed:** an unknown database format, setting or plugin release stops that vault with a message, instead of being guessed at ([`COMPATIBILITY.md`](COMPATIBILITY.md)).
 
@@ -15,7 +15,7 @@ This is an independent client, not affiliated with the Self-hosted LiveSync proj
 
 ## Install
 
-Every release has static binaries for Linux (x86_64 and aarch64, musl), a universal macOS binary and a Termux build, with `SHA256SUMS`, on the [releases page](https://github.com/nytafar/livesync-native/releases).
+Every release has static binaries for Linux (x86_64 and aarch64, musl), a universal macOS binary, a Windows x86_64 `.zip` and a Termux build, with `SHA256SUMS`, on the [releases page](https://github.com/nytafar/livesync-native/releases).
 
 **Script** (Linux and macOS, into `~/.local/bin`, no sudo): it downloads the archive for this machine, checks it against the release's `SHA256SUMS` and stops on a mismatch.
 
@@ -30,6 +30,18 @@ sh install.sh                         # --version 0.4.0, --prefix DIR or --bin-d
 
 **Docker:** `ghcr.io/nytafar/lsync` for amd64 and arm64, [below](#docker).
 
+**Windows** (x86_64, no admin rights): download `lsync-<version>-x86_64-pc-windows-msvc.zip` and `SHA256SUMS`, then in PowerShell:
+
+```powershell
+(Get-FileHash .\lsync-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLower()   # compare with its line in SHA256SUMS
+Expand-Archive .\lsync-*-x86_64-pc-windows-msvc.zip -DestinationPath $env:TEMP\lsync
+$bin = "$env:LOCALAPPDATA\Programs\lsync"; New-Item -ItemType Directory -Force $bin | Out-Null
+Copy-Item $env:TEMP\lsync\lsync-*\lsync.exe $bin
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$bin", "User")
+```
+
+A new terminal then finds `lsync`. The C runtime is linked in, so nothing else needs installing. See [Windows](#windows) for what differs there.
+
 **By hand:** download `lsync-<version>-<target>.tar.gz` and `SHA256SUMS`, check with `sha256sum -c --ignore-missing SHA256SUMS` (macOS: `shasum -a 256 -c`), and put `lsync` on your `PATH`. On macOS a binary downloaded with a browser is quarantined: `xattr -d com.apple.quarantine lsync` once.
 
 **From source** (Rust stable): `cargo install --locked --git https://github.com/nytafar/livesync-native lsync`, or `cargo build --release -p lsync` in a checkout. Build and test instructions are in [AGENTS.md](AGENTS.md).
@@ -41,7 +53,7 @@ lsync account add home --url https://couch.example.net --user me   # asks for th
 lsync vault add notes --db vault --folder ~/Notes                    # --include/--exclude for some folders
 lsync connect                     # check that the database is one lsync can sync
 lsync sync                        # optional: the first sync now, in the foreground
-lsync service install             # run `lsync serve` at login (systemd user service, or a LaunchAgent)
+lsync service install             # run `lsync serve` at login (systemd user service, LaunchAgent, or a Windows logon task)
 lsync status --all                # every vault of the service
 ```
 
@@ -71,9 +83,9 @@ A database that a plugin or CLI from 1.0.46 on set up new is refused for now (NF
 
 ## The service
 
-`lsync serve` runs every enabled vault in `lsync.toml` in one process, with one HTTP connection pool per server. A failing vault is retried, from 15 s to 15 minutes, without stopping the others. `lsync service install` runs it under systemd or launchd; `kill -HUP` or `lsync reload` rereads the config, and `lsync account …` and `lsync vault …` tell it to.
+`lsync serve` runs every enabled vault in `lsync.toml` in one process, with one HTTP connection pool per server. A failing vault is retried, from 15 s to 15 minutes, without stopping the others. `lsync service install` runs it under systemd, launchd or the Windows Task Scheduler; `kill -HUP` or `lsync reload` rereads the config, and `lsync account …` and `lsync vault …` tell it to.
 
-**The control socket.** The service listens on a Unix socket, never on the network: `$XDG_RUNTIME_DIR/lsync/control.sock` on Linux, `~/Library/Application Support/lsync/control.sock` on macOS, `/run/lsync/control.sock` for the system service (`$LSYNC_RUNTIME_DIR` overrides). Only the service's own user may connect (checked per connection with `SO_PEERCRED` or `getpeereid`), and for the system service the members of its `--group`. The protocol is newline-delimited JSON, stable within a major version and documented under [Reference](#reference), so a status bar, a script or an agent can use it: `printf '%s\n' '{"v":1,"id":1,"method":"status"}' | socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/lsync/control.sock"`.
+**The control socket.** The service listens on a Unix socket, never on the network: `$XDG_RUNTIME_DIR/lsync/control.sock` on Linux, `~/Library/Application Support/lsync/control.sock` on macOS, `/run/lsync/control.sock` for the system service (`$LSYNC_RUNTIME_DIR` overrides). Only the service's own user may connect (checked per connection with `SO_PEERCRED` or `getpeereid`), and for the system service the members of its `--group`. The protocol is newline-delimited JSON, stable within a major version and documented under [Reference](#reference), so a status bar, a script or an agent can use it: `printf '%s\n' '{"v":1,"id":1,"method":"status"}' | socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/lsync/control.sock"`. On Windows it is a named pipe instead, for your user alone ([Windows](#windows)).
 
 **One CLI, two paths.** Every command for a vault asks the socket first. When the service runs that vault, the command runs inside the service, which holds the vault's locks; otherwise the CLI opens the engine itself, one-shot. The output and the exit code are the same either way.
 
@@ -163,6 +175,20 @@ Run the other commands in the running container (`docker exec lsync lsync vault 
 - **Menu bar:** `lsync status --follow --format=swiftbar` is a streamable [SwiftBar](https://github.com/swiftbar/SwiftBar) plugin.
 - The macOS build passes the whole test suite in CI, but has not yet been field-checked on a Mac with a real vault. Case-insensitive volumes behave as Android's shared storage does: a remote rename that changes only case keeps the old spelling on disk. On a case-sensitive APFS volume, a case-only rename is sent as a rename of the same note.
 
+## Windows
+
+lsync runs on Windows 10 and 11 (x86_64) with the same commands, options and output as elsewhere. Where Windows works differently:
+
+- **The service.** `lsync service install` registers the Task Scheduler task `\lsync` for your user: it starts at your logon, without admin rights and without a window. It runs `lsync service run`, a small supervisor that keeps `lsync serve` going as systemd and launchd do elsewhere. It starts it again 10 s after an unsuccessful exit (Task Scheduler itself only retries a task that fails to start) and appends its log to `%LOCALAPPDATA%\lsync\logs\lsync.log`, moved aside to `lsync.log.1` above 10 MiB. `lsync service logs [-f] [-n 100]` shows it, `status` reads the task and the supervisor, and `uninstall` stops the service cleanly and removes the task. The task runs while you are signed in: it stops at sign-out and starts again at the next sign-in. There is no service without a logon, so `--linger` and the system service (`--system`, `--run-as`, `--group`, `--socket-group`) are refused.
+- **The control channel** is the named pipe `\\.\pipe\lsync.<your SID>` (with a hash of the folder after it when `LSYNC_RUNTIME_DIR` names another one than `%LOCALAPPDATA%\lsync\run`), never on the network. Its ACL lets in your user alone, it refuses remote clients, and each side checks that the process at the other end runs as you, so another user can neither connect nor stand in for your service. `control.lock` in that folder keeps it to one service.
+- **No signals.** `lsync reload` does what `kill -HUP` does elsewhere, and `lsync sync-now` what `kill -USR1` does. The service stops cleanly on Ctrl+C or Ctrl+Break, when its console closes, at sign-out and at shutdown, and when the event `Local\lsync-stop-<pid>` is set (the supervisor's SIGTERM).
+- **Folders.** The config is `%APPDATA%\lsync\lsync.toml` and the indexes are under `%LOCALAPPDATA%\lsync\state`; `XDG_CONFIG_HOME` and `XDG_STATE_HOME` still win when set. `~` is `%USERPROFILE%`. An absolute folder needs a drive (`C:\Notes`; `\Notes` is refused). In `lsync.toml`, write a path with `/` (`folder = "C:/Users/me/Notes"`) or in single quotes (`'C:\Users\me\Notes'`): in a TOML `"string"` a backslash starts an escape, and the error says so. `lsync vault add` writes the file for you. Paths longer than 260 characters work without the system's long-path setting.
+- **Passwords.** `secrets.toml` (the default `file:` store) and its folder get an ACL for your user alone, and a file others can read is refused with the command that fixes it. `--secret keyring:NAME` keeps a password in the Credential Manager instead: a generic credential `lsync:NAME` for your user on this machine (`cmdkey /list:lsync:NAME` shows it).
+- **Names.** NTFS ignores case. As on macOS, two server names that differ only in case are one file here, so the second is skipped ("case collision"), and a remote rename that changes only the case keeps the old spelling on disk. A name Windows cannot hold is skipped with the reason, shown by `lsync status` and never retried. That means `: * ? " < > |`, `\` and control characters, a DOS device name such as `CON`, `NUL`, `COM1` or `LPT1` (also with an extension, as `con.md`) anywhere in the path, and a name that ends in a dot or a space (Windows would drop that and write another name). [`COMPATIBILITY.md`](COMPATIBILITY.md) compares this with the plugin on Windows. Line endings are never changed: a note with CRLF stays byte for byte as it is.
+- **The trash.** `trash = "system"` moves a file deleted elsewhere to the Recycle Bin of its drive, where Restore puts it back. Removable and network drives have none (Windows would delete for good), so such a vault does not start with `trash = "system"` and says why. A path longer than 260 characters cannot go to the Recycle Bin; the file is then left in place and the error reported.
+- **Notifications.** `lsync serve --notify` shows Windows toasts, through Windows PowerShell, which shows as their sender. A `--notify-command` may be a `.cmd` or `.bat` file. Such a file cannot take a line break in an argument, so it gets line breaks in the title and body as spaces; the exact text is in `LSYNC_NOTIFY_TITLE` and `LSYNC_NOTIFY_BODY`.
+- The Windows build passes the whole test suite in CI (windows-latest). It has been checked by hand on Windows 11 against a real CouchDB, beside a Linux machine, plain and end-to-end encrypted (AGENTS.md, "Windows field check"). There is no ARM64 build yet.
+
 ## Android app
 
 A foreground service keeps one or more vault folders on the phone in sync, whether or not Obsidian is open. Edits from other devices land in under a second, phone edits are pushed about 2 s after Obsidian saves them, and it comes back by itself after a reboot or an app update. It keeps only a small index and fetches content on demand: the first sync of 2,458 files took 62 s. The password and the end-to-end encryption passphrase are encrypted with a key in the Android Keystore.
@@ -200,7 +226,7 @@ To rerun: `scripts/bench/snapshot.sh` once, then `scripts/bench/run.sh --contend
 
 ## Status and limits
 
-Working: pull-only and two-way sync, the service with its control socket and installers, and the Android app, tested against the official CLI on every scenario and on a Samsung S22+ (Android 16) syncing a real 10,000-file vault. The macOS build passes the test suite in CI.
+Working: pull-only and two-way sync, the service with its control socket and installers, and the Android app, tested against the official CLI on every scenario and on a Samsung S22+ (Android 16) syncing a real 10,000-file vault. The macOS and Windows builds pass the test suite in CI, and the Windows build has synced a test vault with a Linux machine through a real CouchDB, plain and end-to-end encrypted.
 
 End-to-end encryption (V2, as the plugin and CLI write it by default) works in every command and in the Android app, which takes the passphrase in a vault's setup and settings.
 
@@ -235,7 +261,7 @@ Not yet:
   - anything matching the local `syncIgnoreRegEx`, or not matching a set `syncOnlyRegEx` (upstream syntax: entries joined by `|[]|`, `!!` negates, spaces and newlines are dropped);
   - anything an ignore file ignores, when ignore files are on;
   - files over `syncMaxSizeInMB`;
-  - names the vault's filesystem cannot hold. The rules (forbidden characters, case and Unicode folding, name length) are probed on the vault's filesystem when it is opened, so Android's shared storage, an exFAT stick and ext4 each get their own. Such names are marked `skipped` ("unwritable name"), shown by `status` and never retried;
+  - names the vault's filesystem cannot hold. The rules (forbidden characters, case and Unicode folding, name length) are probed on the vault's filesystem when it is opened, so Android's shared storage, an exFAT stick and ext4 each get their own; on Windows, Win32's own rules (no DOS device names, no name ending in a dot or a space) hold on every filesystem, and are not probed. Such names are marked `skipped` ("unwritable name"), shown by `status` and never retried;
   - a second document whose name folds to the same file on a case-insensitive filesystem ("case collision with …").
 - **Handles errors one file at a time.** A local I/O error on one file (unreadable, a file where a folder should be) defers that file to the retry queue; the rest of the batch and the changes sequence move on.
 - On Android, creates an empty `.nomedia` at the vault root, so MediaStore and Google Photos leave the vault's images alone.
@@ -262,7 +288,7 @@ Not yet:
 <details>
 <summary>Accounts, vaults and passwords (<code>lsync.toml</code>)</summary>
 
-One file, `$XDG_CONFIG_HOME/lsync/lsync.toml` (`~/.config/lsync/lsync.toml`), holds every account and vault of the machine. An **account** is a server, a user and where its password is kept; a **vault** is an account, a database, a folder and its options. Several vaults may use one account (the password is entered once), and two vaults may sync one database with different folder scopes: each is its own device to the other LiveSync clients.
+One file, `$XDG_CONFIG_HOME/lsync/lsync.toml` (`~/.config/lsync/lsync.toml`; Windows: `%APPDATA%\lsync\lsync.toml`), holds every account and vault of the machine. An **account** is a server, a user and where its password is kept; a **vault** is an account, a database, a folder and its options. Several vaults may use one account (the password is entered once), and two vaults may sync one database with different folder scopes: each is its own device to the other LiveSync clients.
 
 ```toml
 [account.home]
@@ -324,8 +350,8 @@ These commands edit the file in place and keep its comments and layout; a change
 
 | `secret` | Where the password is |
 |---|---|
-| `file:KEY` (the default, `file:<account>`) | `secrets.toml` beside `lsync.toml`, mode 0600, `"KEY" = "password"` per line; refused while others can read it (but for the system service's: root's, 0640 to the service's group, in root's `/etc/lsync`) |
-| `keyring:KEY` | the system keyring: the macOS Keychain (a generic password, service `lsync`, account `KEY`), or on Linux the Secret Service of the desktop session (gnome-keyring, KWallet, KeePassXC), in the default keyring with `service=lsync` and `username=KEY` (`secret-tool lookup service lsync username KEY` finds it) |
+| `file:KEY` (the default, `file:<account>`) | `secrets.toml` beside `lsync.toml`, mode 0600 (Windows: an ACL for the user alone), `"KEY" = "password"` per line; refused while others can read it (but for the system service's: root's, 0640 to the service's group, in root's `/etc/lsync`) |
+| `keyring:KEY` | the system keyring: the macOS Keychain (a generic password, service `lsync`, account `KEY`), the Windows Credential Manager (a generic credential `lsync:KEY` for this user on this machine), or on Linux the Secret Service of the desktop session (gnome-keyring, KWallet, KeePassXC), in the default keyring with `service=lsync` and `username=KEY` (`secret-tool lookup service lsync username KEY` finds it) |
 | `credential:NAME` | a systemd credential: the file `NAME` in `$CREDENTIALS_DIRECTORY` (`LoadCredential=` or `LoadCredentialEncrypted=` in the unit). For the system service, root sets it with `sudo lsync --system account add|passwd`, which runs `systemd-creds encrypt` into `/etc/credstore.encrypted/NAME` (the password on its stdin). The system service's names start with `lsync-` (`credential:lsync-home`): root never reads, writes, removes or loads into the unit any other credential in those folders |
 | `env:VAR` | the environment variable `VAR` |
 
@@ -365,7 +391,7 @@ lsync status --follow --waybar  # one Waybar JSON line per change (--format=swif
 lsync serve --notify          # desktop notifications for stops, conflicts and a failing vault
 ```
 
-- **Reload.** `kill -HUP`, `lsync reload`, and every `lsync account ...`, `lsync vault ...` or `lsync configure` that changes the file make the service reread it. Only the vaults whose settings changed (an account's URL, user or password included) are started, stopped or restarted; the others keep running, also while the reload waits for a command running on one that changed. A file that cannot be read changes nothing. With `--vault NAME`, a vault removed from the file or disabled is stopped (it must be there when the service starts). `kill -USR1` is "sync now" for every vault; SIGTERM and SIGINT stop the service.
+- **Reload.** `kill -HUP`, `lsync reload`, and every `lsync account ...`, `lsync vault ...` or `lsync configure` that changes the file make the service reread it. Only the vaults whose settings changed (an account's URL, user or password included) are started, stopped or restarted; the others keep running, also while the reload waits for a command running on one that changed. A file that cannot be read changes nothing. With `--vault NAME`, a vault removed from the file or disabled is stopped (it must be there when the service starts). `kill -USR1` is "sync now" for every vault; SIGTERM and SIGINT stop the service. Windows has no such signals: `lsync reload` and `lsync sync-now` do the same, and Ctrl+C, Ctrl+Break, sign-out, shutdown and the event `Local\lsync-stop-<pid>` stop it.
 - **Pause** stops a vault's engine and lets go of its folders until `resume`. A paused vault takes changes from a reload and starts with them at `resume`. Pausing is not kept across a restart of the service.
 - **`lsync daemon`** runs one vault, from `lsync.toml`, a profile file or flags and `LSYNC_*` alone, as before (`lsync --profile bench daemon` included). It fails at once when the vault cannot start; after that it is supervised like the service's vaults (retried instead of exiting). It takes the control socket when no other service holds it, and runs without one otherwise.
 
@@ -384,7 +410,7 @@ lsync serve --notify          # desktop notifications for stops, conflicts and a
 
 `pause`, `resume`, `sync-now`, `reload`, `events` and `status --all` need a running service; they name a vault with `--vault` (or `--profile`) on the command line, never from `LSYNC_PROFILE`, and act on every vault without one.
 
-**Where the socket is.** `$LSYNC_RUNTIME_DIR/control.sock` when that is set; else `$XDG_RUNTIME_DIR/lsync/control.sock` (Linux) or `~/Library/Application Support/lsync/control.sock` (macOS) for a user's service, and `$RUNTIME_DIRECTORY` or `/run/lsync/control.sock` for `lsync --system serve`. Clients look at `$LSYNC_RUNTIME_DIR` alone when it is set, else at the user's socket and then the system's (with `--system`, only at the system's). It is a Unix socket and never listens on the network; a remote client goes through SSH (`ssh server lsync status --all --json`).
+**Where the socket is.** On Windows it is the named pipe `\\.\pipe\lsync.<SID>` ([Windows](#windows)), with the same protocol, and the rest of this paragraph and the next one are about Unix. `$LSYNC_RUNTIME_DIR/control.sock` when that is set; else `$XDG_RUNTIME_DIR/lsync/control.sock` (Linux) or `~/Library/Application Support/lsync/control.sock` (macOS) for a user's service, and `$RUNTIME_DIRECTORY` or `/run/lsync/control.sock` for `lsync --system serve`. Clients look at `$LSYNC_RUNTIME_DIR` alone when it is set, else at the user's socket and then the system's (with `--system`, only at the system's). It is a Unix socket and never listens on the network; a remote client goes through SSH (`ssh server lsync status --all --json`).
 
 **Who may connect.** Before anything is bound, the socket's folder must be a real folder (not a link) owned by the service's user; it is made 0700, and a wider folder is tightened only when it holds nothing but the socket and its lock. The socket is 0600. Every connection's peer is checked (`SO_PEERCRED` on Linux, `getpeereid` on macOS) and must be the service's own user; `lsync --system serve --socket-group GROUP` also lets in that group's members (folder 0750 and socket 0660, owned by the group). Anyone else gets one `forbidden` line and is disconnected. The service holds an flock on `control.lock` beside the socket while it runs: a second service is refused and told which process holds it, and a socket left by a crashed service is replaced. A client uses a socket only in a folder no one but its owner can write to, owned by the client's own user (another owner only for the system folder `/run/lsync`), and only when the process behind it runs as that owner. A socket the client cannot connect to (none, a stale one, no permission, as a system service's folder is to users outside its group) is no service: it tries the next one, and the CLI then runs the command itself, which the engine's locks keep off a vault a service holds. A service that is there but turns the user away (`forbidden`) is an error that says so.
 
@@ -469,7 +495,7 @@ Style it with the classes, for example `#custom-lsync.stopped, #custom-lsync.err
 
 `lsync status --follow --format=swiftbar` does the same for [SwiftBar](https://github.com/swiftbar/SwiftBar) on macOS as a streamable plugin: put `exec lsync status --follow --format=swiftbar` in a plugin script with `# <swiftbar.type>streamable</swiftbar.type>`. `--format=text` and `--format=json` print a line for people or scripts. Without `--follow`, each prints one line and exits.
 
-**Notifications.** `lsync serve --notify` (or `LSYNC_NOTIFY=1`) shows desktop notifications, with `notify-send` on Linux and `osascript` on macOS, for a safety stop, the upstream stop, a remote lock, files newly in conflict, and a vault that keeps failing (its engine ends with an error, or it reports errors for 5 minutes without reaching the server in between; at most once every 30 minutes for a vault that keeps crashing). Each is shown once when it starts or its reason changes, never again while it holds; a file in conflict is shown again only after it was resolved and fell into conflict anew. What a vault shows when the service starts, or when a reload adds it, is not news. `--notify-command PROGRAM` runs your own program instead, as `PROGRAM -- TITLE BODY` (the `--` keeps a body that starts with a dash, such as a file named `-u.md`, from being read as an option; `notify-send` takes it as is) with `LSYNC_NOTIFY_KIND`, `LSYNC_NOTIFY_VAULT` and `LSYNC_NOTIFY_URGENCY` set.
+**Notifications.** `lsync serve --notify` (or `LSYNC_NOTIFY=1`) shows desktop notifications, with `notify-send` on Linux, `osascript` on macOS and a toast through Windows PowerShell on Windows, for a safety stop, the upstream stop, a remote lock, files newly in conflict, and a vault that keeps failing (its engine ends with an error, or it reports errors for 5 minutes without reaching the server in between; at most once every 30 minutes for a vault that keeps crashing). Each is shown once when it starts or its reason changes, never again while it holds; a file in conflict is shown again only after it was resolved and fell into conflict anew. What a vault shows when the service starts, or when a reload adds it, is not news. `--notify-command PROGRAM` runs your own program instead, as `PROGRAM -- TITLE BODY` (the `--` keeps a body that starts with a dash, such as a file named `-u.md`, from being read as an option; `notify-send` takes it as is) with `LSYNC_NOTIFY_KIND`, `LSYNC_NOTIFY_VAULT`, `LSYNC_NOTIFY_URGENCY`, and the text again in `LSYNC_NOTIFY_TITLE` and `LSYNC_NOTIFY_BODY`, set (a Windows `.cmd` or `.bat` gets line breaks in TITLE and BODY as spaces).
 
 </details>
 
@@ -482,7 +508,7 @@ Style it with the classes, for example `#custom-lsync.stopped, #custom-lsync.err
 lsync service install            # Linux desktop: a systemd user service, from login to logout
 lsync service install --linger   # a server: the user service starts at boot and runs without a login
 lsync service status [--json]    # installed, enabled, running, lingering, and whether the socket answers
-lsync service logs [-f] [-n 100] # the journal (macOS: ~/Library/Logs/lsync/lsync.log)
+lsync service logs [-f] [-n 100] # the journal (macOS: ~/Library/Logs/lsync/lsync.log; Windows: %LOCALAPPDATA%\lsync\logs\lsync.log)
 lsync service uninstall          # stops it and removes the unit; config, state and vaults stay
 lsync doctor [--json]            # what the service needs, checked (below)
 ```
@@ -500,6 +526,7 @@ lsync doctor [--json]            # what the service needs, checked (below)
   ```
 
   `/etc/systemd/system/lsync.service` runs `lsync --system serve` as `--run-as` (required: no default, and root only when named), with `ConfigurationDirectory=`, `StateDirectory=` and `RuntimeDirectory=lsync`, `UMask=0007` (files the service writes are group-writable and not readable by others), `ProtectSystem=strict`, `PrivateTmp` and `NoNewPrivileges`; `systemctl reload lsync` runs `lsync --system reload`. The binary must be one only root can change (`sudo install -m755 target/release/lsync /usr/local/bin/lsync`), and `--config` is refused: the service reads `/etc/lsync/lsync.toml`. **The config stays root's.** `/etc/lsync` is root's, 0750 with the service's group (the `--run-as` user's primary group, the unit's `Group=`; `ConfigurationDirectoryMode=0750`), and `lsync.toml` and `secrets.toml` in it are root's, 0640 with that group: the service reads them and cannot change them, and every edit is root's (`sudo lsync --system account|vault ...`, which keep that layout). `install` refuses a config folder, or a `lsync.toml` or `secrets.toml`, that is not root's, is a symlink or has a second hard link, and touches nothing else in the folder (the config lock stays root's, 0600, and is never opened through a symlink). That group must be the user's alone: `install` refuses a primary group that another user has as theirs or that lists other members (a shared `users` group, or `nobody`'s `nogroup`), and `lsync --system doctor` reports it; give the service a user of its own (`sudo useradd --system --user-group --create-home --home-dir /var/lib/lsync-home lsync`). `secrets.toml` holds the passwords of accounts on the `file:` store in plain text, readable by the service's group, so `install` warns about each one: `credential:lsync-NAME` keeps them encrypted, for the service alone. The drop-in `lsync.service.d/lsync-vaults.conf` lists the vault folders as `ReadWritePaths=` (the only places the service may write besides its state folder) and the accounts' systemd credentials (`LoadCredentialEncrypted=` from `/etc/credstore.encrypted/NAME`, or `LoadCredential=` from `/etc/credstore/NAME`); `lsync --system vault ...` and `account ...` rewrite it when that changes, and a restart applies it. The service cannot create a missing folder there, so root does: `install` creates each missing vault folder (below) and state folder (0700) the config names, for the service's user (`--print` lists them first), and `sudo lsync --system vault add|edit` creates the `--folder` or `--state-dir` it names; no other command creates one. A folder is created only beneath folders nobody but root can change, reached through no one else's symlink; parents made on the way stay root's (0755). A vault with `trash = "system"` is refused: the home trash is read-only to the service. Root never runs a system vault itself (`sudo lsync --system sync` and the like, and `sudo lsync --system serve` by hand while the unit runs the service as another user, are refused: the folders and state are the service user's); run those as the service's user (`sudo -u USER -g GROUP lsync --system ...`) or through the service. With `--group GROUP` the service gets that group as a supplementary group (`SupplementaryGroups=`) and its members may use the control socket (folder 0750, socket 0660, both the group's), for agents running as other users: `status --all`, `pause`, `resume`, `sync-now`, `events`, `reload`, and `lsync --system --vault NAME status|sync|fetch|pull`. They cannot read the config (`--group` may not be the user's own group), so the service runs those by name, with its own settings. Vault folders that `install` or `vault add|edit` creates are shared with that group (2770: setgid, so what the service writes there is the group's too); without `--group` they are 0770 with the user's own group.
+- **Windows:** the Task Scheduler task `\lsync`, registered with `schtasks /Create /XML` for the current user (no admin rights): a logon trigger for that user, run with their logon session's token at the least privilege, with no time limit and not stopped on battery. It runs `%SystemRoot%\System32\conhost.exe --headless lsync.exe [--config FILE] service run [--env K=V]…`, so no window appears, and `--env` carries `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `LSYNC_RUNTIME_DIR` as the unit's `Environment=` does. `lsync service run` is the supervisor ([Windows](#windows)): one per user and session (a named mutex). It starts `lsync serve` in a job object, so that it ends with the supervisor, restarts it 10 s after an exit other than 0, and ends after an exit 0. On `uninstall`, or on a new `install` replacing it, it stops `lsync serve` with its stop event, waiting 30 s before it kills it. `install` never replaces a task named `lsync` that it did not register (its description says so), and `--print` shows the task's XML.
 - **macOS:** `~/Library/LaunchAgents/no.nyta.lsync.plist`, loaded into `gui/<uid>` with `launchctl bootstrap`: `RunAtLoad`, `KeepAlive` when it exits with an error, the log in `~/Library/Logs/lsync/`. It is not a `Background` process, which would throttle its I/O and timers. A vault under `~/Documents`, `~/Desktop`, `~/Downloads` or iCloud Drive needs Full Disk Access for the lsync binary.
 
 </details>

@@ -12,6 +12,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+On Windows, clone with `core.autocrlf` off (`git clone -c core.autocrlf=false ...`): the golden vectors and fixtures are compared byte for byte. The gate is the same there; tests of what Windows does not have (the system service, the shell installer, systemd's notification socket) are `cfg(unix)`, each with the reason, and Windows has its own twins (the named pipe, the logon task).
+
 `cargo test` needs no network or database. The engine tests run against an in-process mock CouchDB with revision trees (`crates/livesync-engine/tests/common`). The golden tests read `fixtures/golden/*.json`, including the splitter vectors.
 
 ## Golden vectors
@@ -78,7 +80,7 @@ The binary links only `libc`, `libm` and `libdl`. TLS is rustls with bundled web
 
 ## CI and releasing
 
-`.github/workflows/ci.yml` runs the gate on Linux and macOS, the Android gate (`scripts/build-apk.sh --unsigned`) and the universal macOS binary (both architectures, `scripts/ci/macos-universal.sh`, then `install.sh` from the built archives) on every push and PR.
+`.github/workflows/ci.yml` runs the gate on Linux, macOS and Windows (where it also packs and runs the Windows `.zip`), the Android gate (`scripts/build-apk.sh --unsigned`) and the universal macOS binary (both architectures, `scripts/ci/macos-universal.sh`, then `install.sh` from the built archives) on every push and PR.
 
 `.github/workflows/upstream-interop.yml` runs `scripts/interop.sh` weekly (and by hand: `gh workflow run upstream-interop.yml [-f tag=<release>]`) against the official CLI of the pinned release and, when upstream has a newer one, of that release too (built by `scripts/upstream.sh cli`), on a throwaway CouchDB service container published on 127.0.0.1:8411 and set up by `scripts/ci/couchdb-init.sh`. A newer upstream release alone fails nothing: the bump job then runs `scripts/bump-upstream.sh --check <release>` and `cargo test` in its own checkout, and fails only when the move is not mechanical ("Bumping upstream"), with the moved fixtures and the watched diffs in its summary. So a red run always has something to read, and a green one that notes a newer release means `scripts/bump-upstream.sh` is all it takes. It publishes nothing. To try another release locally: `LSYNC_UPSTREAM_TAG=<tag> scripts/interop.sh` (it builds that release into its own reference folder and says it is not the pin).
 
@@ -90,7 +92,7 @@ gh run watch "$(gh run list -w Release -L1 --json databaseId -q '.[0].databaseId
 ```
 
 - Tags are `v<major>.<minor>.<patch>[-<pre>]`; a `-<pre>` tag makes a pre-release. The APK's versionName is the tag without `v`; its versionCode is `VERSION_CODE_BASE` (in the workflow) plus the workflow's run number, so it rises with every run. Only ever raise the base; renaming the workflow file resets the run number.
-- Assets: `livesync-android-<version>.apk` (signed with the sideload key), `lsync-<version>-<target>.tar.gz` for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `universal-apple-darwin` (lipo of the two) and `aarch64-linux-android` (Termux), `install.sh`, `SHA256SUMS`, notes with the commits since the previous tag. Each archive holds `lsync-<version>-<target>/` with `lsync`, `README.md`, the licences and `NOTICE` (`scripts/ci/pack-cli.sh`); `install.sh`, `pkg/` and the Docker build rely on that layout.
+- Assets: `livesync-android-<version>.apk` (signed with the sideload key), `lsync-<version>-<target>.tar.gz` for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `universal-apple-darwin` (lipo of the two) and `aarch64-linux-android` (Termux), `lsync-<version>-x86_64-pc-windows-msvc.zip` (with `lsync.exe`, its C runtime linked in by `.cargo/config.toml`), `install.sh`, `SHA256SUMS`, notes with the commits since the previous tag. Each archive holds `lsync-<version>-<target>/` with `lsync`, `README.md`, the licences and `NOTICE` (`scripts/ci/pack-cli.sh`); `install.sh`, `pkg/` and the Docker build rely on that layout.
 - After a release, the AUR package, the Homebrew formula and the Docker image are published by hand from `pkg/` (`pkg/README.md`): `pkg/fill.sh` fills the templates' version and checksums from the release's `SHA256SUMS`. `crates/lsync/tests/packaging.rs` runs `install.sh` and `fill.sh` on a fake release in the gate.
 - Signing comes from repository secrets `SIDELOAD_KEYSTORE_BASE64`, `SIDELOAD_STORE_PASSWORD`, `SIDELOAD_KEY_PASSWORD` (and optional `SIDELOAD_KEY_ALIAS`, default `livesync`); the optional repository variable `SIDELOAD_CERT_SHA256` pins the signer. A tag push without them fails; it is never released unsigned.
 - `gh workflow run release.yml -f version=0.0.0-ci-test` builds the same assets into a draft release (unsigned when the secrets are missing) without creating a tag. Delete it afterwards: `gh release delete v0.0.0-ci-test --yes`.
@@ -128,6 +130,22 @@ scripts/testbed/testbed.sh drop t1
   - Which folder and database: `~/.config/livesync-android/testbed.env` (`TESTBED_SOURCE_VAULT`, optionally `REAL_DB`), outside the repo.
 - **The official CLI** is the pinned release's (`scripts/upstream.sh cli`). A new empty database gets `pathNormalizationVersion` 0 from it, the path identity lsync syncs (a CLI from 1.0.46 on would otherwise set up NFC path identity, which lsync refuses).
 - **Limits.** Writes go only to `tb-*` databases on the dev container and only under `~/scratch/lsync-testbed`. Keep vault folders there, never in `/tmp`, which is tmpfs.
+
+## Windows field check
+
+Run on 2026-12-20 on Windows 11 (x86_64, NTFS, a user without admin rights) against a real CouchDB, with oma's lsync (Linux, `main` at 735090d) as the other device. The databases were set up by the official CLI with `pathNormalizationVersion` 0: one plain, one end-to-end encrypted (V2, no path obfuscation). Each Windows "device" had its own `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `LSYNC_RUNTIME_DIR`, as in the testbed. Files were compared by `find . -type f ! -path './.*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum` on both sides (`sha256sum -t` in Git Bash, for the same format).
+
+| # | Scenario | Result |
+|---|---|---|
+| 1 | First push of a 31-file vault (21 notes, 21 of them CRLF) to an empty plain database; oma pulls into an empty folder; a second Windows device pulls too | 21 notes, the same digest on all three; CRLF kept; `.obsidian/` and `.gitignore` stay out |
+| 2 | Both ways, with the service running from its logon task: an edit, a new note in a new folder, a delete, a move into a folder; from Windows a 287-character path; from oma `spm?.md`, `a:b.md`, `CON.md`, `punktum.`, `mellomrom.md ` (trailing space), `#tag.md` | All changes on every device, byte for byte; the five names Windows cannot hold are skipped there with their reasons in `lsync status`; `#tag.md` syncs; the long path syncs both ways |
+| 3 | Conflicts both ways (one side paused while both edit the same note), and case-only renames both ways | Each side keeps its edit and lists the conflict; a case-only rename is not sent from Windows, and one from oma keeps the old spelling on Windows, as on every case-insensitive volume (README, Windows) |
+| 4 | The encrypted database from a Windows device whose password and passphrase are in the Credential Manager: first push, then edits, a new note with ÆØÅ and a delete both ways | The same digest on both sides |
+| 5 | The service: `lsync serve` killed (as a crash), then `service uninstall` and `install` | The supervisor started it again after 10 s; uninstall stopped it through its stop event ("a stop request: shutting down") and removed the task; the new install ran at once |
+| 6 | `lsync doctor` with the service installed | Every check ok: the config, the file store and the Credential Manager, the vault folder, the task, the running service and its pipe |
+| 7 | The mass-delete stop: 21 of 24 notes deleted on a device, then `lsync sync` | Exit 3 with the stop in `status`, nothing deleted on the server; restoring the files cleared it |
+
+Found and fixed on the way: a folder past the Win32 path limit could not be watched (it synced only on the 15-minute rescan; `a92c65b`), and the supervisor's log lines were in local time beside `lsync serve`'s UTC (`789041f`). Not exercised: an actual sign-out and sign-in, since the session running the check could not sign out. The task's logon trigger was registered and the task started as Task Scheduler starts it (`schtasks /Run`), but the trigger was not seen to fire at a sign-in. The stop at sign-out (Windows' logoff event to the console) is the same clean stop as the stop event's, and was not seen either.
 
 ## Interop check against the official CLI
 
