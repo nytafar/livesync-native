@@ -158,8 +158,15 @@ fn a_plugin_data_json_becomes_an_account_and_a_disabled_vault() {
     // The password: in the secret store, never in lsync.toml.
     assert!(!m.config().contains("synthetic-password-1"));
     assert!(m.secrets().contains("synthetic-password-1"), "{}", m.secrets());
+    let secrets = m.root.join("config/lsync/secrets.toml");
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&secrets).unwrap().permissions();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+    }
+    #[cfg(windows)]
     assert!(
-        livesync_engine::platform::testutil::is_owner_only(&m.root.join("config/lsync/secrets.toml")),
+        livesync_engine::platform::testutil::is_owner_only(&secrets),
         "secrets.toml is this user's alone"
     );
     // The vault reads as any other.

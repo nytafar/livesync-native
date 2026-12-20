@@ -248,6 +248,13 @@ fn commands_for_a_served_vault_run_in_the_service_with_the_same_output() {
     wait_until("the vault running in the service", || {
         m.served_state("notes").as_deref() == Some("running")
     });
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(m.root.join("run")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
+    #[cfg(windows)]
     assert!(
         livesync_engine::platform::testutil::is_owner_only(&m.root.join("run")),
         "the runtime folder is this user's alone"
