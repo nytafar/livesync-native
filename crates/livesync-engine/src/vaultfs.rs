@@ -791,7 +791,7 @@ fn trash_if_matches_with(
     before_move();
     #[cfg(windows)]
     if let Trash::System(_) = trash {
-        return recycle_judged(root, &target, hash, f, ours);
+        return recycle_judged(root, &target, hash, f, ours, &crate::platform::windows::recycle);
     }
     let to = move_to_trash(root, rel, &target, trash)?;
     // Another file took the name between the check and the move (an
@@ -823,17 +823,23 @@ fn trash_if_matches_with(
 }
 
 /// Windows' system trash: the file judged (`f`, still open, `ours` its
-/// identity) goes to the Recycle Bin through the shell, which records where
-/// it came from for Restore. The shell takes a path, not a handle, so the
-/// checks around it are these:
+/// identity) goes to the Recycle Bin through the shell (`shell`, which
+/// tests replace), which records where it came from for Restore. The
+/// shell takes a path, not a handle, and may delete permanently what it
+/// cannot recycle, so the checks around it are these:
 ///
 /// - Right before the move, the path must still name the judged file;
 ///   another one there (an editor's atomic save) is left alone and
 ///   reported as diverged.
+/// - A file the Recycle Bin would not keep, by the user's settings (the
+///   drive set to remove files at once, the policy that says so, a file
+///   above the drive's maximum), is not handed to the shell: it stays,
+///   with an error.
 /// - Afterwards the judged file must be in the Recycle Bin (its final path,
-///   read through the handle, is under `$Recycle.Bin`). If an atomic save
-///   landed in the few milliseconds the shell takes, the newer file went to
-///   the Recycle Bin instead, where it is kept, not deleted; that is logged.
+///   read through the handle, is under `$Recycle.Bin`); only then is it
+///   trashed. If the shell deleted it permanently after all, it is
+///   written back from the handle, which still reads it, and that is an
+///   error too.
 /// - An edit through a handle opened before the move lands in the recycled
 ///   file and is handed back, as for the other trashes.
 #[cfg(windows)]
@@ -843,7 +849,9 @@ fn recycle_judged(
     hash: &str,
     mut f: File,
     ours: Option<(u64, u64)>,
+    shell: &dyn Fn(&Path) -> io::Result<()>,
 ) -> io::Result<RemoveOutcome> {
+    use crate::platform::windows as w;
     let now = crate::platform::path_file_id(target);
     if ours.is_some() && now != ours {
         return match read_state(target)? {
@@ -854,25 +862,57 @@ fn recycle_judged(
             None => Ok(RemoveOutcome::AlreadyGone),
         };
     }
-    crate::platform::windows::recycle(target)?;
-    let to = crate::platform::windows::final_path(&f);
-    let in_bin = to
-        .as_ref()
-        .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains("\\$recycle.bin\\"));
-    if !in_bin {
-        tracing::warn!(
-            "{}: the file sent to the Recycle Bin was not the one checked (it was replaced meanwhile); both are kept, the newer one in the Recycle Bin",
-            target.display()
-        );
+    let drive = w::volume_root(target)?;
+    if let Some(why) = w::BinSettings::of(&drive).refusal(&drive, f.metadata()?.len()) {
+        return Err(io::Error::other(format!(
+            "not moved to the Recycle Bin, where Windows would delete it permanently ({why}); it is left in place"
+        )));
     }
-    let (after, content) = hash_reader(&mut f)?;
-    prune_empty_dirs(root, target);
-    if after != hash {
-        return Ok(RemoveOutcome::Raced { displaced: content });
+    let moved = shell(target);
+    let to = w::final_path(&f).filter(|p| in_recycle_bin(p));
+    if let Some(to) = to {
+        let (after, content) = hash_reader(&mut f)?;
+        prune_empty_dirs(root, target);
+        if after != hash {
+            return Ok(RemoveOutcome::Raced { displaced: content });
+        }
+        return Ok(RemoveOutcome::Trashed { to });
     }
-    Ok(RemoveOutcome::Trashed {
-        to: to.unwrap_or_else(|| PathBuf::from("$Recycle.Bin")),
-    })
+    // Not in the Recycle Bin. Still here: the shell failed.
+    if ours.is_some() && crate::platform::path_file_id(target) == ours {
+        return Err(moved.err().unwrap_or_else(|| {
+            io::Error::other("the shell reported it moved to the Recycle Bin, but it is still in place")
+        }));
+    }
+    // Gone, and not to the Recycle Bin: deleted permanently. The handle
+    // still reads it; put it back.
+    let (_, content) = hash_reader(&mut f)?;
+    let modified = f.metadata().and_then(|m| m.modified()).ok();
+    let why = match moved {
+        Ok(()) => "the shell deleted it permanently instead of moving it to the Recycle Bin".to_string(),
+        Err(e) => format!("the shell deleted it permanently ({e})"),
+    };
+    Err(io::Error::other(match write_back(target, &content, modified) {
+        Ok(()) => format!("{why}; it was written back from the copy lsync held open"),
+        Err(e) => format!("{why}, and writing it back failed ({e}); the server still has its synced content"),
+    }))
+}
+
+/// Whether `p` is in a Recycle Bin (`X:\$Recycle.Bin\...`).
+#[cfg(windows)]
+fn in_recycle_bin(p: &Path) -> bool {
+    p.to_string_lossy().to_ascii_lowercase().contains("\\$recycle.bin\\")
+}
+
+/// Put `content` back at `target`, which must be free, with its old time.
+#[cfg(windows)]
+fn write_back(target: &Path, content: &[u8], modified: Option<std::time::SystemTime>) -> io::Result<()> {
+    let mut out = OpenOptions::new().write(true).create_new(true).open(target)?;
+    out.write_all(content)?;
+    if let Some(t) = modified {
+        out.set_modified(t)?;
+    }
+    out.sync_all()
 }
 
 /// What kind of folder a vault is (spec D11).
@@ -1359,6 +1399,74 @@ mod tests {
         let out = trash_if_matches(&root, "e.md", &hash_bytes(b"synced"), &trash).unwrap();
         assert!(matches!(out, RemoveOutcome::Diverged { .. }), "{out:?}");
         assert_eq!(fs::read(root.join("e.md")).unwrap(), b"edited");
+    }
+
+    /// Windows: a file the shell deletes permanently instead of recycling
+    /// (what it does with one the Recycle Bin cannot take) is never
+    /// "trashed": it is written back, with its time, and that is an error.
+    /// A shell that fails leaves it where it is.
+    #[cfg(windows)]
+    #[test]
+    fn the_recycle_bin_never_deletes_permanently() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let s = atomic_write(&root.join("a.md"), b"synced", 0, &Expect::Absent)
+            .unwrap()
+            .state;
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        File::options()
+            .write(true)
+            .open(root.join("a.md"))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        let judge = || {
+            let f = File::open(root.join("a.md")).unwrap();
+            let ours = crate::platform::open_file_id(&f);
+            (f, ours)
+        };
+        let (f, ours) = judge();
+        let nuke = |p: &Path| fs::remove_file(p);
+        let e = recycle_judged(root, &root.join("a.md"), &s.hash, f, ours, &nuke).unwrap_err();
+        assert!(e.to_string().contains("permanently"), "{e}");
+        assert!(e.to_string().contains("written back"), "{e}");
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), b"synced");
+        assert_eq!(fs::metadata(root.join("a.md")).unwrap().modified().unwrap(), t);
+
+        let (f, ours) = judge();
+        let fails = |_: &Path| Err(io::Error::other("the shell is out"));
+        let e = recycle_judged(root, &root.join("a.md"), &s.hash, f, ours, &fails).unwrap_err();
+        assert!(e.to_string().contains("the shell is out"), "{e}");
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), b"synced");
+    }
+
+    /// Windows: what the Recycle Bin settings make of a file.
+    #[cfg(windows)]
+    #[test]
+    fn the_recycle_bin_settings_say_what_it_would_delete() {
+        use crate::platform::windows::BinSettings;
+        let root = Path::new(r"D:\");
+        let keeps = BinSettings {
+            max_bytes: Some(10 << 20),
+            ..Default::default()
+        };
+        assert_eq!(keeps.refusal(root, 1 << 20), None);
+        let big = keeps.refusal(root, 11 << 20).unwrap();
+        assert!(big.contains("10 MB"), "{big}");
+        let nuke = BinSettings {
+            nuke_on_delete: true,
+            ..Default::default()
+        };
+        assert!(nuke.refusal(root, 1).unwrap().contains("immediately"));
+        let policy = BinSettings {
+            no_recycle_policy: true,
+            ..Default::default()
+        };
+        assert!(policy.refusal(root, 1).unwrap().contains("policy"));
+        // This machine's: readable, whatever they are.
+        let d = tempfile::tempdir().unwrap();
+        let drive = crate::platform::windows::volume_root(d.path()).unwrap();
+        eprintln!("{}: {:?}", drive.display(), BinSettings::of(&drive));
     }
 
     #[test]

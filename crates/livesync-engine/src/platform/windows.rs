@@ -341,6 +341,103 @@ pub fn recycle_bin_for(vault: &Path) -> Result<PathBuf, String> {
     Ok(root)
 }
 
+/// What the user's settings say the Recycle Bin of a drive does with what
+/// is deleted there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinSettings {
+    /// The policy "Do not move deleted files to the Recycle Bin".
+    pub no_recycle_policy: bool,
+    /// The drive's "Don't move files to the Recycle Bin. Remove files
+    /// immediately when deleted."
+    pub nuke_on_delete: bool,
+    /// The drive's maximum size; a larger file is deleted permanently.
+    pub max_bytes: Option<u64>,
+}
+
+impl BinSettings {
+    /// The settings for the drive whose root is `root` (`D:\`), from the
+    /// registry; what cannot be read counts as the default (recycle).
+    pub fn of(root: &Path) -> BinSettings {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        let policy = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
+        let no_recycle_policy = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+            .into_iter()
+            .any(|hive| reg_dword(hive, policy, "NoRecycleFiles") == Some(1));
+        let (mut nuke_on_delete, mut max_bytes) = (false, None);
+        if let Some(guid) = volume_guid(root) {
+            let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}");
+            nuke_on_delete = reg_dword(HKEY_CURRENT_USER, &key, "NukeOnDelete") == Some(1);
+            max_bytes = reg_dword(HKEY_CURRENT_USER, &key, "MaxCapacity").map(|mb| u64::from(mb) << 20);
+        }
+        BinSettings {
+            no_recycle_policy,
+            nuke_on_delete,
+            max_bytes,
+        }
+    }
+
+    /// Why a file of `size` bytes would be deleted permanently instead of
+    /// recycled on `root`, if it would.
+    pub fn refusal(&self, root: &Path, size: u64) -> Option<String> {
+        if self.no_recycle_policy {
+            return Some("the policy \"Do not move deleted files to the Recycle Bin\" is on".into());
+        }
+        if self.nuke_on_delete {
+            return Some(format!(
+                "the Recycle Bin of {} is set to remove files immediately",
+                root.display()
+            ));
+        }
+        match self.max_bytes {
+            Some(max) if size > max => Some(format!(
+                "it is larger ({size} bytes) than the Recycle Bin of {} may hold ({} MB)",
+                root.display(),
+                max >> 20
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// `{GUID}` of the volume whose root is `root`.
+fn volume_guid(root: &Path) -> Option<String> {
+    let mut r = unverbatim(root).into_os_string();
+    if !r.to_string_lossy().ends_with('\\') {
+        r.push("\\");
+    }
+    let w = wide(&r);
+    let mut buf = [0u16; 64];
+    // SAFETY: a valid mount point string; the buffer's length is given.
+    if unsafe { FS::GetVolumeNameForVolumeMountPointW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } == 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let name = String::from_utf16_lossy(&buf[..n]);
+    let (start, end) = (name.find('{')?, name.find('}')?);
+    Some(name[start..=end].to_string())
+}
+
+/// A DWORD from the registry, if it is there.
+fn reg_dword(hive: windows_sys::Win32::System::Registry::HKEY, key: &str, value: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry as R;
+    let (k, v) = (wide(key), wide(value));
+    let mut data = 0u32;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    // SAFETY: valid strings; `data` is a DWORD and `len` says so.
+    let rc = unsafe {
+        R::RegGetValueW(
+            hive,
+            k.as_ptr(),
+            v.as_ptr(),
+            R::RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(data)
+}
+
 /// Put `path` in the Recycle Bin (`SHFileOperationW` with
 /// `FOF_ALLOWUNDO`, no UI). The shell takes no verbatim path, so `path` is
 /// given without its `\\?\` prefix; it cannot take an overlong one at all:
