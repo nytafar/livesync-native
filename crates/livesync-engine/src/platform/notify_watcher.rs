@@ -5,6 +5,11 @@
 //! vault under `/var/...`), so a watched directory whose canonical path
 //! differs is remembered and reported paths are mapped back to it.
 //!
+//! On Windows each directory is watched through its verbatim path (`\\?\`,
+//! with `/` made `\\`): the backend opens it with a plain `CreateFileW`, which
+//! fails past the Win32 path limit (and on a mixed-separator path there).
+//! Events then name files under the verbatim path, mapped back the same way.
+//!
 //! FSEvents reports the two names of a rename as two separate events
 //! (`RenameMode::Any`), with nothing that ties them together, where inotify
 //! pairs them by cookie (`RenameMode::Both`). [`RenamePairer`] pairs them: a
@@ -192,23 +197,37 @@ impl NotifyWatcher {
     }
 }
 
+/// The path the backend is given for `dir` (Windows: verbatim, see the
+/// module docs).
+fn watch_path(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(v) = crate::platform::windows::verbatim(dir) {
+        return v;
+    }
+    dir.to_path_buf()
+}
+
 impl Watcher for NotifyWatcher {
     fn watch_dir(&mut self, dir: &Path) -> io::Result<()> {
-        if let Ok(real) = std::fs::canonicalize(dir) {
-            if real != dir {
-                let mut a = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
-                if !a.iter().any(|(_, given)| given == dir) {
+        let target = watch_path(dir);
+        {
+            let mut a = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
+            for real in [std::fs::canonicalize(dir).ok(), Some(target.clone())]
+                .into_iter()
+                .flatten()
+            {
+                if real != dir && !a.iter().any(|(r, given)| given == dir && *r == real) {
                     a.push((real, dir.to_path_buf()));
                 }
             }
         }
         self.inner
-            .watch(dir, RecursiveMode::NonRecursive)
+            .watch(&target, RecursiveMode::NonRecursive)
             .map_err(io::Error::other)
     }
 
     fn unwatch_dir(&mut self, dir: &Path) {
-        let _ = self.inner.unwatch(dir);
+        let _ = self.inner.unwatch(&watch_path(dir));
         self.aliases
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -409,5 +428,37 @@ mod tests {
             }
         }
         panic!("no event for {}; saw {seen:?}", want.display());
+    }
+
+    /// Windows: a folder past the Win32 path limit, given with mixed
+    /// separators as the engine may join a relative path, is watched, and
+    /// its events name files under the path as given.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_past_the_path_limit_is_watched() {
+        let d = tempfile::tempdir().unwrap();
+        let seg = "a-folder-name-long-enough-to-pass-the-limit-soon";
+        let rel = [seg; 6].join("/");
+        let dir = d.path().join(&rel);
+        assert!(dir.as_os_str().len() > 280);
+        std::fs::create_dir_all(crate::platform::windows::verbatim(&dir).unwrap()).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut w = NotifyWatcher::new(tx).unwrap();
+        w.watch_dir(&dir).unwrap();
+        std::fs::write(crate::platform::windows::verbatim(&dir.join("n.md")).unwrap(), b"x").unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while Instant::now() < until {
+            match rx.try_recv() {
+                Ok(WatchEvent::Changed(p)) if p.ends_with("n.md") => {
+                    assert!(p.starts_with(&dir), "{} is not under the given path", p.display());
+                    w.unwatch_dir(&dir);
+                    return;
+                }
+                Ok(ev) => seen.push(ev),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        panic!("no event for n.md; saw {seen:?}");
     }
 }
