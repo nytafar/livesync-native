@@ -175,12 +175,13 @@ mod tests {
         std::fs::create_dir(&v).unwrap();
         assert!(check_vault_root(&v).is_ok());
         assert!(check_vault_root(&d.path().join("not-yet")).is_ok());
-        std::fs::set_permissions(&v, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let readable = std::fs::read_dir(&v).is_ok(); // root reads anything
+        // Root reads anything: then the test is skipped (or fails, if
+        // the precondition is required).
+        if !crate::platform::testutil::make_unreadable(&v) {
+            return;
+        }
         let r = check_vault_root(&v);
         std::fs::set_permissions(&v, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if !readable {
-            assert!(r.unwrap_err().contains("no access to the vault folder"));
-        }
+        assert!(r.unwrap_err().contains("no access to the vault folder"));
     }
 }

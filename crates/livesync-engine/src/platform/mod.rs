@@ -333,10 +333,22 @@ pub mod testutil {
     }
 
     /// Whether the current user can read `p` despite [`set_unreadable`]
-    /// (root on Unix), which makes permission-based checks meaningless.
+    /// (root on Unix), which makes permission-based checks meaningless:
+    /// then the test is skipped, or fails by the [`precondition`].
     pub fn unreadable_is_ignored(p: &Path) -> bool {
         set_unreadable(p);
-        std::fs::File::open(p).is_ok()
+        let ignored = std::fs::File::open(p).is_ok();
+        let why = format!("this user can still read {} after set_unreadable (root)", p.display());
+        !precondition(REQUIRE_DENY, !ignored, &why)
+    }
+
+    /// The precondition of a test of a pipe this user may not open: an
+    /// ordinary open of `name` is refused.
+    #[cfg(windows)]
+    pub fn pipe_is_closed_to_me(name: &Path) -> bool {
+        let opened = std::fs::OpenOptions::new().read(true).write(true).open(name);
+        let why = format!("this user can still open the pipe {} that denies it", name.display());
+        precondition(REQUIRE_DENY, opened.is_err(), &why)
     }
 
     /// A symbolic link to a folder. Windows: a symbolic link where the

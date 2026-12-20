@@ -781,6 +781,9 @@ fn a_pipe_that_cannot_be_opened_is_no_service() {
             .create_with_security_attributes_raw(&name, (&mut attrs as *mut _) as *mut std::ffi::c_void)
     }
     .unwrap();
+    if !livesync_engine::platform::testutil::pipe_is_closed_to_me(&name) {
+        return;
+    }
     let r = Client::connect(&name);
     assert!(matches!(r, Ok(None)), "{:?}", r.err());
     // No pipe at all: no service either.

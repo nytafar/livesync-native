@@ -758,15 +758,15 @@ mod tests {
         let v = d.path();
         let s = v.join(".snapshots");
         std::fs::create_dir_all(s.join("1")).unwrap();
-        std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o000)).unwrap();
-        // Root reads anything; the check is moot there.
-        let blocked = std::fs::read_dir(&s).is_err();
+        // Root reads anything: then the test is skipped (or fails, if
+        // the precondition is required).
+        if !livesync_engine::platform::testutil::make_unreadable(&s) {
+            return;
+        }
         let r = refusal(v);
         std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if blocked {
-            let m = r.expect("it fails closed");
-            assert!(m.contains(".snapshots could not be checked"), "{m}");
-            assert!(!m.contains("is enabled") && !m.contains("disable the plugin"), "{m}");
-        }
+        let m = r.expect("it fails closed");
+        assert!(m.contains(".snapshots could not be checked"), "{m}");
+        assert!(!m.contains("is enabled") && !m.contains("disable the plugin"), "{m}");
     }
 }

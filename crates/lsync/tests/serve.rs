@@ -475,7 +475,11 @@ fn a_socket_this_user_cannot_reach_means_running_here() {
     // As a system service's folder looks to a user outside its group.
     let run = m.root.join("run");
     std::fs::create_dir_all(&run).unwrap();
-    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root enters it anyway: then the test is skipped (or fails, if the
+    // precondition is required).
+    if !livesync_engine::platform::testutil::make_unreadable(&run) {
+        return;
+    }
     let synced = m.run(&["--vault", "notes", "sync"]);
     let status = m.run(&["--vault", "notes", "status"]);
     let pause = m.run(&["pause"]);
@@ -507,6 +511,9 @@ fn a_pipe_this_user_cannot_open_means_running_here() {
             .create_with_security_attributes_raw(m.socket(), (&mut attrs as *mut _) as *mut std::ffi::c_void)
     }
     .unwrap();
+    if !livesync_engine::platform::testutil::pipe_is_closed_to_me(&m.socket()) {
+        return;
+    }
     let synced = m.run(&["--vault", "notes", "sync"]);
     let status = m.run(&["--vault", "notes", "status"]);
     let pause = m.run(&["pause"]);
@@ -1023,10 +1030,10 @@ fn the_system_service_has_its_own_config_state_and_socket() {
     // A socket-group member outside the service's group may not read its
     // config (root's, 0750/0640 to that group): a command for one of its
     // vaults goes to the service by name. Here the folder is made
-    // unreadable to this user instead (not as root, who reads it anyway).
-    if unsafe { libc::geteuid() } != 0 {
+    // unreadable to this user instead (not as root, who reads it anyway:
+    // skipped then, or a failure if the precondition is required).
+    if livesync_engine::platform::testutil::make_unreadable(&etc) {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o000)).unwrap();
         let st = m.run(&["--system", "--vault", "notes", "status", "--json"]);
         let sync = m.run(&["--system", "--vault", "notes", "sync", "--json"]);
         let given = m.run(&["--system", "--vault", "notes", "--db", "other", "sync"]);
