@@ -416,18 +416,24 @@ pub struct Dirs {
 impl Dirs {
     /// Windows: `XDG_CONFIG_HOME` and `XDG_STATE_HOME` still win when set
     /// (scripts and tests use them); otherwise the config is in
-    /// `%APPDATA%\lsync` (roaming, as settings are) and the indexes in
-    /// `%LOCALAPPDATA%\lsync\state` (local: they describe this machine's
-    /// copy). `~` is `%USERPROFILE%`.
+    /// `%LOCALAPPDATA%\lsync` and the indexes in `%LOCALAPPDATA%\lsync\state`.
+    /// Not the roaming `%APPDATA%`: a roaming profile would copy
+    /// `secrets.toml`, passwords in plain text, to the domain's server and to
+    /// other machines, and `lsync.toml` names this machine's folders, whose
+    /// indexes stay here. `~` is `%USERPROFILE%`.
     #[cfg(windows)]
     pub fn from_env() -> Dirs {
-        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        Dirs::windows_from(&|k| std::env::var_os(k))
+    }
+
+    #[cfg(windows)]
+    fn windows_from(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Dirs {
+        let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let home = var("USERPROFILE").or_else(|| var("HOME"));
         let base = home.clone().unwrap_or_else(|| PathBuf::from("."));
-        let appdata = var("APPDATA").unwrap_or_else(|| base.join("AppData").join("Roaming"));
         let local = var("LOCALAPPDATA").unwrap_or_else(|| base.join("AppData").join("Local"));
         Dirs {
-            config: var("XDG_CONFIG_HOME").unwrap_or(appdata).join("lsync"),
+            config: var("XDG_CONFIG_HOME").unwrap_or_else(|| local.clone()).join("lsync"),
             state: var("XDG_STATE_HOME")
                 .map(|p| p.join("lsync"))
                 .unwrap_or_else(|| local.join("lsync").join("state")),
@@ -765,6 +771,37 @@ pub(crate) fn list<'a>(names: impl Iterator<Item = &'a String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows: config, secrets and indexes stay on this machine, never in
+    /// the roaming profile; the XDG variables still win.
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_config_and_secrets_out_of_the_roaming_profile() {
+        let env = |k: &str| match k {
+            "USERPROFILE" => Some(r"C:\Users\me".into()),
+            "APPDATA" => Some(r"C:\Users\me\AppData\Roaming".into()),
+            "LOCALAPPDATA" => Some(r"C:\Users\me\AppData\Local".into()),
+            _ => None,
+        };
+        let d = Dirs::windows_from(&env);
+        assert_eq!(
+            d.config_file(),
+            PathBuf::from(r"C:\Users\me\AppData\Local\lsync\lsync.toml")
+        );
+        assert_eq!(
+            d.secrets_file(),
+            PathBuf::from(r"C:\Users\me\AppData\Local\lsync\secrets.toml")
+        );
+        assert_eq!(d.state, PathBuf::from(r"C:\Users\me\AppData\Local\lsync\state"));
+        let xdg = |k: &str| match k {
+            "XDG_CONFIG_HOME" => Some(r"D:\cfg".into()),
+            k => env(k),
+        };
+        assert_eq!(
+            Dirs::windows_from(&xdg).secrets_file(),
+            PathBuf::from(r"D:\cfg\lsync\secrets.toml")
+        );
+    }
 
     /// A Unix absolute path as this platform's: Windows wants a drive.
     fn abs(p: &str) -> PathBuf {
