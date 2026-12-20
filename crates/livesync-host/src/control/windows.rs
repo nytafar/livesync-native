@@ -17,7 +17,14 @@
 //!   `LockFileEx` lock, released by the kernel when the process dies) for
 //!   as long as it runs, and creates the pipe's first instance with
 //!   `FILE_FLAG_FIRST_PIPE_INSTANCE`, which fails while any other process
-//!   has that name, so no one can sit on it either.
+//!   has that name, so the service never shares it.
+//! - **A known limit: the name can be taken first.** Pipe names are
+//!   machine-wide and this one is predictable, unlike a Unix socket in a
+//!   folder only its user may enter. Another local user who creates a pipe
+//!   by that name first keeps the service from starting (it says another
+//!   process has the pipe), and the commands then run on their own or
+//!   refuse that pipe (below). Nothing is exposed either way; it takes a
+//!   second account on the machine, and ends when that user's process does.
 //! - **The client checks the service too.** It opens the pipe only to
 //!   identify (`SECURITY_IDENTIFICATION`, so the service cannot act as the
 //!   client), and uses it only when the server's process runs as this user
@@ -264,10 +271,11 @@ pub fn bind(dir: &Path, policy: &Policy) -> Result<Bound, BindError> {
         let e = io::Error::last_os_error();
         return Err(match e.raw_os_error().map(|c| c as u32) {
             // Someone has the name: another service (with another lock
-            // folder spelling), or a process sitting on it.
+            // folder spelling), or a process sitting on it, maybe another
+            // user's (see the module docs).
             Some(F::ERROR_ACCESS_DENIED) | Some(F::ERROR_PIPE_BUSY) => BindError::Running {
                 path: name.clone(),
-                holder: " (another process has the pipe)".into(),
+                holder: " (another process has the pipe: another lsync service, or a program of another user's that took the name first)".into(),
             },
             _ => BindError::Io(format!("creating {}: {e}", name.display())),
         });
