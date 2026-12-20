@@ -181,6 +181,8 @@ pub trait SecretStore: Send + Sync {
 pub struct FileStore {
     path: PathBuf,
     /// The uid that counts as root (the tests' own stands in for it).
+    /// Unix only: Windows has no shared root-owned layout.
+    #[cfg_attr(not(unix), allow(dead_code))]
     root: u32,
 }
 
@@ -245,7 +247,37 @@ impl FileStore {
             && crate::edit::shared_group(dir, Some(self.root)) == Some(md.gid())
     }
 
-    #[cfg(not(unix))]
+    /// Windows: the file must be the user's own, and its DACL may give
+    /// nobody else read or write access (SYSTEM and Administrators aside,
+    /// who can read any file, as root can on Unix).
+    #[cfg(windows)]
+    fn check_mode(&self) -> Result<(), SecretError> {
+        use livesync_engine::platform::windows::{access_of, account_name};
+        let a = access_of(&self.path)
+            .map_err(|e| SecretError::Failed(format!("reading the permissions of {}: {e}", self.path.display())))?;
+        let fix = format!(
+            "run `icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:F\"`",
+            self.path.display()
+        );
+        if !a.owner_is_me {
+            return Err(SecretError::Unavailable(format!(
+                "{} belongs to {}, not to this user; {fix}, then `takeown /f` it if needed",
+                self.path.display(),
+                account_name(&a.owner)
+            )));
+        }
+        if !a.others.is_empty() {
+            let who: Vec<String> = a.others.iter().map(|s| account_name(s)).collect();
+            return Err(SecretError::Unavailable(format!(
+                "{} can be read by other users ({}); {fix}",
+                self.path.display(),
+                who.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn check_mode(&self) -> Result<(), SecretError> {
         Ok(())
     }
@@ -691,6 +723,42 @@ mod tests {
             e.contains("line 2") && !e.contains("leaky") && !e.contains("unterminated"),
             "{e}"
         );
+    }
+
+    /// Windows: `secrets.toml` and its folder get an owner-only DACL, a
+    /// rewrite keeps it, and a file others can read is refused with the
+    /// command that fixes it.
+    #[cfg(windows)]
+    #[test]
+    fn file_store_is_private_keeps_comments_and_refuses_open_acls() {
+        use livesync_engine::platform::testutil::is_owner_only;
+        use livesync_engine::platform::windows::{current_user, set_dacl};
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("lsync/secrets.toml");
+        let s = FileStore::new(path.clone());
+        assert_eq!(s.get("a").unwrap(), None);
+        s.set("a", &Secret::new("one")).unwrap();
+        assert!(is_owner_only(&path));
+        assert!(is_owner_only(path.parent().unwrap()), "the folder too");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("# my note\n");
+        std::fs::write(&path, &text).unwrap();
+        s.set("b", &Secret::new("two \"quoted\"")).unwrap();
+        assert_eq!(s.get("b").unwrap().unwrap().expose(), "two \"quoted\"");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("# my note"));
+        assert!(is_owner_only(&path));
+        assert!(s.delete("a").unwrap());
+        assert_eq!(s.keys().unwrap(), vec!["b".to_string()]);
+
+        // Everyone may read it: refused, with the fix, without the secret.
+        let me = current_user().unwrap().to_string_sid();
+        set_dacl(&path, &format!("D:P(A;;FA;;;{me})(A;;FR;;;WD)"), true).unwrap();
+        let e = s.get("b").unwrap_err();
+        assert!(e.to_string().contains("icacls"), "{e}");
+        assert!(!e.to_string().contains("two"), "no secret in the message");
+        assert!(matches!(s.availability(), Availability::Unavailable(_)));
+        set_dacl(&path, &format!("D:P(A;;FA;;;{me})"), true).unwrap();
+        assert_eq!(s.get("b").unwrap().unwrap().expose(), "two \"quoted\"");
     }
 
     /// The system service reads root's secrets.toml (0640) through the

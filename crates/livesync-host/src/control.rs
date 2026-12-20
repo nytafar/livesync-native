@@ -29,23 +29,48 @@
 //! cannot connect to (none, a stale one, no permission) is no service: it
 //! tries the next one, and the CLI then runs the command itself (the
 //! engine's own locks still keep it off a vault a service holds).
+//!
+//! **Windows** has no Unix sockets lsync can serve with tokio; there the
+//! channel is a named pipe with the same protocol, made as safe
+//! ([`windows`]): `\\.\pipe\lsync.<user SID>` (a hash of
+//! `$LSYNC_RUNTIME_DIR` added when that is set), an owner-only DACL, remote
+//! clients rejected, the client's and the server's process tokens checked
+//! as the peer credentials are here, and `control.lock` in
+//! `%LOCALAPPDATA%\lsync\run` (or `$LSYNC_RUNTIME_DIR`) for one service
+//! at a time.
 
 use crate::protocol::{
     check_hello, code, event, method, AllowDeletesParams, CommandParams, CtlError, Event, FlushParams, Hello, Incoming,
     ReloadParams, Request, Response, VaultParam, WaitParams, MAX_LINE, PROTOCOL,
 };
 use crate::service::{Command, Service};
+#[cfg(unix)]
 use livesync_engine::platform::{read_holder, Holder, LockError, LockFile};
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc, watch};
-use tracing::{debug, info, warn};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::sync::watch;
+use tokio::sync::{broadcast, mpsc};
+use tracing::warn;
+#[cfg(unix)]
+use tracing::{debug, info};
+
+#[cfg(windows)]
+pub mod windows;
+#[cfg(windows)]
+pub use windows::{
+    bind, client_sockets, current_user_label, group_id, prepare_dir, serve, service_dir, socket_path,
+    use_system_service, Bound, Policy,
+};
 
 pub const SOCKET_NAME: &str = "control.sock";
 pub const LOCK_NAME: &str = "control.lock";
@@ -53,6 +78,7 @@ pub const LOCK_NAME: &str = "control.lock";
 pub const SYSTEM_DIR: &str = "/run/lsync";
 /// The longest socket path every platform takes (`sun_path` is 104 bytes
 /// on macOS, 108 on Linux, with the terminating NUL).
+#[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 103;
 
 /// Which service a socket is for.
@@ -62,11 +88,19 @@ pub enum Kind {
     System,
 }
 
+#[cfg(unix)]
 fn env_dir(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// Where the control socket of a service whose folder is `dir` is.
+#[cfg(unix)]
+pub fn socket_path(dir: &Path) -> PathBuf {
+    dir.join(SOCKET_NAME)
+}
+
 /// The directory a service of this kind binds its socket in.
+#[cfg(unix)]
 pub fn service_dir(kind: Kind) -> Result<PathBuf, String> {
     if let Some(d) = env_dir("LSYNC_RUNTIME_DIR") {
         return Ok(d);
@@ -89,6 +123,7 @@ pub fn service_dir(kind: Kind) -> Result<PathBuf, String> {
     }
 }
 
+#[cfg(unix)]
 fn user_dir() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         return env_dir("HOME").map(|h| h.join("Library/Application Support/lsync"));
@@ -96,10 +131,12 @@ fn user_dir() -> Option<PathBuf> {
     env_dir("XDG_RUNTIME_DIR").map(|d| d.join("lsync"))
 }
 
+#[cfg(unix)]
 static SYSTEM_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// This process works with the system service (`lsync --system`): its
 /// clients use only the system service's socket, never a user service's.
+#[cfg(unix)]
 pub fn use_system_service() {
     SYSTEM_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
 }
@@ -107,6 +144,7 @@ pub fn use_system_service() {
 /// The sockets a client tries, in order: `$LSYNC_RUNTIME_DIR` alone when
 /// it is set; else the user service's, then the system service's (only
 /// the system service's after [`use_system_service`]).
+#[cfg(unix)]
 pub fn client_sockets() -> Vec<PathBuf> {
     if let Some(d) = env_dir("LSYNC_RUNTIME_DIR") {
         return vec![d.join(SOCKET_NAME)];
@@ -122,12 +160,20 @@ pub fn client_sockets() -> Vec<PathBuf> {
 }
 
 /// This process's real user ID.
+#[cfg(unix)]
 pub fn current_uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
 }
 
+/// This user, as messages name it (`uid 1000`; Windows: `DOMAIN\user`).
+#[cfg(unix)]
+pub fn current_user_label() -> String {
+    format!("uid {}", current_uid())
+}
+
 /// The user and group of the process at the other end of a Unix socket.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Peer {
     pub uid: u32,
@@ -157,7 +203,7 @@ pub fn peer_of(fd: RawFd) -> std::io::Result<Peer> {
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub fn peer_of(fd: RawFd) -> std::io::Result<Peer> {
     let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
     // SAFETY: both out-pointers are valid for writes.
@@ -168,6 +214,7 @@ pub fn peer_of(fd: RawFd) -> std::io::Result<Peer> {
 }
 
 /// Who may use a service's socket.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     /// The service's own user.
@@ -176,6 +223,7 @@ pub struct Policy {
     pub group: Option<u32>,
 }
 
+#[cfg(unix)]
 impl Policy {
     pub fn own_user() -> Policy {
         Policy {
@@ -202,6 +250,7 @@ impl Policy {
 }
 
 /// A user's name and primary group.
+#[cfg(unix)]
 fn passwd_of(uid: u32) -> Option<(String, u32)> {
     let mut buf = vec![0u8; 4096];
     loop {
@@ -225,6 +274,7 @@ fn passwd_of(uid: u32) -> Option<(String, u32)> {
 }
 
 /// The members a group lists, with the group's ID, by name or by ID.
+#[cfg(unix)]
 fn group_entry(name: Option<&str>, gid: u32) -> Option<(u32, Vec<String>)> {
     let cname = match name {
         Some(n) => Some(std::ffi::CString::new(n).ok()?),
@@ -266,6 +316,7 @@ fn group_entry(name: Option<&str>, gid: u32) -> Option<(u32, Vec<String>)> {
 ///
 /// `mem` is NULL or points to a NULL-terminated array of pointers to
 /// NUL-terminated strings, all valid for the call.
+#[cfg(unix)]
 pub unsafe fn group_members_of(mem: *mut *mut libc::c_char) -> Vec<String> {
     let mut names = Vec::new();
     if mem.is_null() {
@@ -285,12 +336,14 @@ pub unsafe fn group_members_of(mem: *mut *mut libc::c_char) -> Vec<String> {
 }
 
 /// A group's ID by name.
+#[cfg(unix)]
 pub fn group_id(name: &str) -> Result<u32, String> {
     group_entry(Some(name), 0)
         .map(|(gid, _)| gid)
         .ok_or_else(|| format!("no group named {name:?}"))
 }
 
+#[cfg(unix)]
 fn in_group(uid: u32, gid: u32) -> bool {
     let Some((name, primary)) = passwd_of(uid) else {
         return false;
@@ -314,6 +367,7 @@ pub enum BindError {
 /// Make `dir` a private directory of this user: created 0700 when missing
 /// (0750 and owned by `group` with a group), refused when it is a symlink,
 /// not a directory, or someone else's, and its mode set when it is wider.
+#[cfg(unix)]
 pub fn prepare_dir(dir: &Path, group: Option<u32>) -> Result<(), BindError> {
     let mode = if group.is_some() { 0o750 } else { 0o700 };
     if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -389,6 +443,7 @@ pub fn prepare_dir(dir: &Path, group: Option<u32>) -> Result<(), BindError> {
 }
 
 /// A bound control socket: the listener, and the lock that makes it ours.
+#[cfg(unix)]
 pub struct Bound {
     listener: std::os::unix::net::UnixListener,
     path: PathBuf,
@@ -397,12 +452,14 @@ pub struct Bound {
     _lock: LockFile,
 }
 
+#[cfg(unix)]
 impl Bound {
     pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
+#[cfg(unix)]
 impl Drop for Bound {
     fn drop(&mut self) {
         if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.ino() == self.ino) {
@@ -412,6 +469,7 @@ impl Drop for Bound {
 }
 
 /// Bind the control socket in `dir` (see the module docs for the steps).
+#[cfg(unix)]
 pub fn bind(dir: &Path, policy: &Policy) -> Result<Bound, BindError> {
     let path = dir.join(SOCKET_NAME);
     if path.as_os_str().len() > MAX_SOCKET_PATH {
@@ -476,6 +534,7 @@ pub fn bind(dir: &Path, policy: &Policy) -> Result<Bound, BindError> {
 }
 
 /// Serve the socket until `shutdown` turns true. Must run on the runtime.
+#[cfg(unix)]
 pub async fn serve(bound: Bound, service: Arc<Service>, policy: Policy, mut shutdown: watch::Receiver<bool>) {
     let listener = match bound.listener.try_clone().and_then(tokio::net::UnixListener::from_std) {
         Ok(l) => l,
@@ -490,7 +549,12 @@ pub async fn serve(bound: Bound, service: Arc<Service>, policy: Policy, mut shut
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    tokio::spawn(connection(stream, service.clone(), policy.clone()));
+                    let admitted = match peer_of(stream.as_raw_fd()) {
+                        Ok(p) if policy.admits(p) => Ok(()),
+                        other => Err(format!("{other:?}")),
+                    };
+                    let (read, write) = stream.into_split();
+                    tokio::spawn(connection(read, write, admitted, service.clone()));
                 }
                 Err(e) => {
                     warn!("control socket: {e}");
@@ -510,13 +574,17 @@ fn line(v: &impl serde::Serialize) -> String {
     s
 }
 
-async fn connection(stream: tokio::net::UnixStream, service: Arc<Service>, policy: Arc<Policy>) {
-    let peer = peer_of(stream.as_raw_fd());
-    let (read, mut write) = stream.into_split();
-    match peer {
-        Ok(p) if policy.admits(p) => {}
-        other => {
-            warn!("control socket: refused a connection from {other:?}");
+/// One client's connection: its requests, answers and events. `admitted`
+/// is the peer check's verdict (with what was found when it refused).
+pub(crate) async fn connection<R, W>(read: R, mut write: W, admitted: Result<(), String>, service: Arc<Service>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    match admitted {
+        Ok(()) => {}
+        Err(other) => {
+            warn!("control socket: refused a connection from {other}");
             let refusal = Response::err(
                 Value::Null,
                 CtlError::new(code::FORBIDDEN, "this user may not use this lsync service"),
@@ -787,14 +855,46 @@ async fn handle(svc: &Arc<Service>, req: Request) -> Result<Value, CtlError> {
 /// `fetch` is never cut off, and a service that stopped answering is never
 /// waited for forever. [`Client::set_timeout`] bounds a call outright.
 pub struct Client {
-    stream: std::os::unix::net::UnixStream,
-    reader: BufReader<std::os::unix::net::UnixStream>,
+    conn: Box<dyn Conn>,
     path: PathBuf,
     next_id: u64,
     /// A line read in part before a read timed out.
     partial: Vec<u8>,
     timeout: Option<Duration>,
     liveness: Duration,
+}
+
+/// A client's blocking connection: a Unix socket, or on Windows a named
+/// pipe. Both give up a read or a write after a time.
+pub(crate) trait Conn: Send {
+    /// Write all of `buf`, giving up after `wait`.
+    fn write_all_within(&mut self, buf: &[u8], wait: Duration) -> std::io::Result<()>;
+    /// Append to `out` up to and including the next `\n`, as
+    /// `BufRead::read_until`; `Ok(0)` at the end of the stream, a
+    /// `WouldBlock` or `TimedOut` error once `wait` ran out (what was read
+    /// by then stays in `out`).
+    fn read_line_within(&mut self, out: &mut Vec<u8>, wait: Option<Duration>) -> std::io::Result<usize>;
+}
+
+#[cfg(unix)]
+struct UnixConn {
+    stream: std::os::unix::net::UnixStream,
+    reader: BufReader<std::os::unix::net::UnixStream>,
+}
+
+#[cfg(unix)]
+impl Conn for UnixConn {
+    fn write_all_within(&mut self, buf: &[u8], wait: Duration) -> std::io::Result<()> {
+        let _ = self.stream.set_write_timeout(Some(wait));
+        self.stream.write_all(buf)
+    }
+
+    fn read_line_within(&mut self, out: &mut Vec<u8>, wait: Option<Duration>) -> std::io::Result<usize> {
+        let _ = self
+            .stream
+            .set_read_timeout(wait.map(|w| w.max(Duration::from_millis(1))));
+        self.reader.read_until(b'\n', out)
+    }
 }
 
 /// How often a waiting client checks that the service still answers.
@@ -830,6 +930,7 @@ impl ClientError {
 /// Whether a socket directory with this owner may be trusted by user `me`:
 /// its own, or the system service's directory, whoever owns it (the
 /// service's user; the peer check then wants that user behind the socket).
+#[cfg(unix)]
 fn owner_allowed(dir: &Path, owner: u32, me: u32) -> Result<(), ClientError> {
     if owner == me || dir == Path::new(SYSTEM_DIR) {
         return Ok(());
@@ -843,6 +944,7 @@ fn owner_allowed(dir: &Path, owner: u32, me: u32) -> Result<(), ClientError> {
 /// Whether a client may trust the socket directory `dir`: only its owner
 /// can write to it, and that owner may be trusted ([`owner_allowed`]).
 /// Returns the owner's uid, which the service must have.
+#[cfg(unix)]
 fn trusted_owner(dir: &Path, md: &std::fs::Metadata) -> Result<u32, ClientError> {
     if !md.file_type().is_dir() {
         return Err(ClientError::Unsafe(format!(
@@ -875,6 +977,23 @@ impl Client {
     /// reached there (no socket, a stale one, no permission to it): not an
     /// error, the caller tries elsewhere or runs locally. `Err` only when
     /// something is there that must not be trusted.
+    #[cfg(windows)]
+    pub fn connect(path: &Path) -> Result<Option<Client>, ClientError> {
+        Ok(windows::connect(path)?.map(|conn| Client::over(conn, path)))
+    }
+
+    fn over(conn: Box<dyn Conn>, path: &Path) -> Client {
+        Client {
+            conn,
+            path: path.to_path_buf(),
+            next_id: 1,
+            partial: Vec::new(),
+            timeout: None,
+            liveness: LIVENESS,
+        }
+    }
+
+    #[cfg(unix)]
     pub fn connect(path: &Path) -> Result<Option<Client>, ClientError> {
         let dir = path.parent().unwrap_or(Path::new("/"));
         let Ok(dir_md) = std::fs::symlink_metadata(dir) else {
@@ -908,15 +1027,7 @@ impl Client {
             )));
         }
         let reader = BufReader::new(stream.try_clone().map_err(|e| ClientError::Io(e.to_string()))?);
-        Ok(Some(Client {
-            stream,
-            reader,
-            path: path.to_path_buf(),
-            next_id: 1,
-            partial: Vec::new(),
-            timeout: None,
-            liveness: LIVENESS,
-        }))
+        Ok(Some(Client::over(Box::new(UnixConn { stream, reader }), path)))
     }
 
     /// The first service that can be reached at [`client_sockets`].
@@ -973,22 +1084,17 @@ impl Client {
             method: method.into(),
             params,
         };
-        let _ = self
-            .stream
-            .set_write_timeout(Some(self.liveness.max(Duration::from_secs(5))));
-        self.stream
-            .write_all(line(&req).as_bytes())
+        let wait = self.liveness.max(Duration::from_secs(5));
+        self.conn
+            .write_all_within(line(&req).as_bytes(), wait)
             .map_err(|e| ClientError::Io(format!("writing to {}: {e}", self.path.display())))?;
         Ok(id)
     }
 
     /// The next line, waiting at most `wait` (`Ok(None)` when it ran out).
     fn read_for(&mut self, wait: Option<Duration>) -> Result<Option<Incoming>, ClientError> {
-        let _ = self
-            .stream
-            .set_read_timeout(wait.map(|w| w.max(Duration::from_millis(1))));
         loop {
-            match self.reader.read_until(b'\n', &mut self.partial) {
+            match self.conn.read_line_within(&mut self.partial, wait) {
                 Ok(0) => {
                     return Err(ClientError::Io(format!(
                         "the service at {} closed the connection",
@@ -1121,7 +1227,7 @@ impl Client {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

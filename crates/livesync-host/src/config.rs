@@ -34,6 +34,13 @@ pub const SYSTEM_CONFIG_DIR: &str = "/etc/lsync";
 /// A system service's state folder, without systemd's `StateDirectory=`.
 pub const SYSTEM_STATE_DIR: &str = "/var/lib/lsync";
 
+/// How an absolute path looks, for messages: on Windows it needs a drive
+/// (`\\notes` is relative to the current drive, so refused).
+#[cfg(windows)]
+const ABS_EXAMPLE: &str = r" (with a drive, such as C:\Notes)";
+#[cfg(not(windows))]
+const ABS_EXAMPLE: &str = "";
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -407,6 +414,28 @@ pub struct Dirs {
 }
 
 impl Dirs {
+    /// Windows: `XDG_CONFIG_HOME` and `XDG_STATE_HOME` still win when set
+    /// (scripts and tests use them); otherwise the config is in
+    /// `%APPDATA%\lsync` (roaming, as settings are) and the indexes in
+    /// `%LOCALAPPDATA%\lsync\state` (local: they describe this machine's
+    /// copy). `~` is `%USERPROFILE%`.
+    #[cfg(windows)]
+    pub fn from_env() -> Dirs {
+        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let home = var("USERPROFILE").or_else(|| var("HOME"));
+        let base = home.clone().unwrap_or_else(|| PathBuf::from("."));
+        let appdata = var("APPDATA").unwrap_or_else(|| base.join("AppData").join("Roaming"));
+        let local = var("LOCALAPPDATA").unwrap_or_else(|| base.join("AppData").join("Local"));
+        Dirs {
+            config: var("XDG_CONFIG_HOME").unwrap_or(appdata).join("lsync"),
+            state: var("XDG_STATE_HOME")
+                .map(|p| p.join("lsync"))
+                .unwrap_or_else(|| local.join("lsync").join("state")),
+            home,
+        }
+    }
+
+    #[cfg(not(windows))]
     pub fn from_env() -> Dirs {
         let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
         let base = home.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -463,7 +492,9 @@ impl Dirs {
     pub fn expand(&self, p: &str) -> PathBuf {
         match (p.strip_prefix('~'), &self.home) {
             (Some(""), Some(h)) => h.clone(),
-            (Some(rest), Some(h)) if rest.starts_with('/') => h.join(rest.trim_start_matches('/')),
+            (Some(rest), Some(h)) if rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\')) => {
+                h.join(rest.trim_start_matches(['/', '\\']))
+            }
             _ => PathBuf::from(p),
         }
     }
@@ -554,14 +585,18 @@ impl Config {
             }
             let folder = v.folder_path(dirs);
             if v.folder.trim().is_empty() || !folder.is_absolute() {
-                return Err(at("folder must be an absolute path or start with ~/".into()));
+                return Err(at(format!(
+                    "folder must be an absolute path{ABS_EXAMPLE} or start with ~/"
+                )));
             }
             if folder.parent().is_none() {
                 return Err(at("the folder cannot be the filesystem root".into()));
             }
             let state = v.state_path(name, dirs);
             if !state.is_absolute() {
-                return Err(at("state_dir must be an absolute path or start with ~/".into()));
+                return Err(at(format!(
+                    "state_dir must be an absolute path{ABS_EXAMPLE} or start with ~/"
+                )));
             }
             check_state_placement(&folder, &state).map_err(at)?;
             check_scope_lists(v).map_err(at)?;
@@ -706,14 +741,16 @@ fn check_state_placement(folder: &Path, state: &Path) -> Result<(), String> {
 }
 
 /// `inner` relative to `outer` in its own spelling, when it lies under it
-/// lexically.
+/// lexically: a vault-relative folder, `/`-separated on every platform (as
+/// a scope entry is written).
 fn display_rel(outer: &str, inner: &str) -> Option<String> {
-    let rel = normalise(Path::new(inner))
+    let segs: Vec<String> = normalise(Path::new(inner))
         .strip_prefix(normalise(Path::new(outer)))
         .ok()?
-        .to_string_lossy()
-        .into_owned();
-    (!rel.is_empty()).then_some(rel)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    (!segs.is_empty()).then(|| segs.join("/"))
 }
 
 pub(crate) fn list<'a>(names: impl Iterator<Item = &'a String>) -> String {
@@ -729,11 +766,33 @@ pub(crate) fn list<'a>(names: impl Iterator<Item = &'a String>) -> String {
 mod tests {
     use super::*;
 
+    /// A Unix absolute path as this platform's: Windows wants a drive.
+    fn abs(p: &str) -> PathBuf {
+        PathBuf::from(t(p))
+    }
+
+    /// Config text with its absolute paths made this platform's (`"/x"`
+    /// is `"C:/x"` on Windows).
+    fn t(text: &str) -> String {
+        if !cfg!(windows) {
+            return text.to_string();
+        }
+        let quoted = text.replace("\"/", "\"C:/");
+        match quoted.strip_prefix('/') {
+            Some(rest) => format!("C:/{rest}"),
+            None => quoted,
+        }
+    }
+
+    fn parse(text: &str, dirs: &Dirs) -> Result<Config, String> {
+        Config::parse(&t(text), dirs)
+    }
+
     fn dirs() -> Dirs {
         Dirs {
-            home: Some("/home/u".into()),
-            config: "/home/u/.config/lsync".into(),
-            state: "/home/u/.local/state/lsync".into(),
+            home: Some(abs("/home/u")),
+            config: abs("/home/u/.config/lsync"),
+            state: abs("/home/u/.local/state/lsync"),
         }
     }
 
@@ -755,9 +814,11 @@ exclude = ["Archive"]
 "#;
 
     fn with(extra: &str) -> Result<Config, String> {
-        Config::parse(&format!("{BASE}{extra}"), &dirs())
+        parse(&format!("{BASE}{extra}"), &dirs())
     }
 
+    /// The system service (systemd's folders) is Linux and macOS only.
+    #[cfg(unix)]
     #[test]
     fn a_system_service_reads_systemds_folders_or_the_fixed_ones() {
         let none = Dirs::system_from(&|_| None);
@@ -781,11 +842,8 @@ exclude = ["Archive"]
         let v = &c.vault["notes"];
         assert!(v.enabled);
         assert_eq!(v.mode, Mode::TwoWay);
-        assert_eq!(v.folder_path(&dirs()), PathBuf::from("/home/u/Notes"));
-        assert_eq!(
-            v.state_path("notes", &dirs()),
-            PathBuf::from("/home/u/.local/state/lsync/notes")
-        );
+        assert_eq!(v.folder_path(&dirs()), abs("/home/u/Notes"));
+        assert_eq!(v.state_path("notes", &dirs()), abs("/home/u/.local/state/lsync/notes"));
         assert_eq!(c.account["home"].secret_ref("home").unwrap(), SecretRef::file("home"));
         assert_eq!(c.implicit_vault(), Some("notes"));
         let rc = v.run_config("notes", &c.account["home"], Some("pw"), &dirs()).unwrap();
@@ -803,7 +861,7 @@ exclude = ["Archive"]
         assert_eq!(w.ignore_files, vec![".gitignore".to_string()]);
         assert_eq!(w.trash, TrashMode::Vault);
         let v = |extra: &str| {
-            Config::parse(
+            parse(
                 &format!("{BASE}[vault.x]\naccount = \"home\"\ndatabase = \"d\"\nfolder = \"/x\"\n{extra}"),
                 &dirs(),
             )
@@ -834,7 +892,7 @@ exclude = ["Archive"]
     fn unknown_keys_and_passwords_are_refused() {
         let e = with("typo = 1\n").unwrap_err();
         assert!(e.contains("typo"), "{e}");
-        let e = Config::parse("[account.a]\nurl = \"https://x\"\npassword = \"pw\"\n", &dirs()).unwrap_err();
+        let e = parse("[account.a]\nurl = \"https://x\"\npassword = \"pw\"\n", &dirs()).unwrap_err();
         assert!(e.contains("never go in lsync.toml") && !e.contains("\"pw\""), "{e}");
         let e =
             with("[vault.x]\naccount = \"home\"\ndatabase = \"d\"\nfolder = \"/x\"\nscope = \"all\"\n").unwrap_err();
@@ -934,7 +992,7 @@ exclude = ["Archive"]
             "{e}"
         );
         // The outer one listed second: still found, the same message.
-        let e = Config::parse(
+        let e = parse(
             "[account.a]\nurl = \"https://x\"\n[vault.a-inner]\naccount = \"a\"\ndatabase = \"i\"\nfolder = \"/v/o/i\"\n[vault.b-outer]\naccount = \"a\"\ndatabase = \"o\"\nfolder = \"/v/o\"\ninclude = [\"i\", \"j\"]\n",
             &dirs(),
         )

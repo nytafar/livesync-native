@@ -47,6 +47,9 @@ fn write_private_as(path: &Path, text: &str, root: Option<u32>) -> std::io::Resu
                 b.mode(0o700);
             }
             b.create(dir)?;
+            // Windows: the folder's DACL is what 0700 is on Unix.
+            #[cfg(windows)]
+            livesync_engine::platform::windows::restrict_to_owner(dir)?;
         }
     }
     let name = path
@@ -89,6 +92,14 @@ fn write_then_rename(
         opts.mode(0o600);
     }
     let mut f = opts.open(tmp)?;
+    // Windows: owner-only before anything is written into it (0600); a
+    // rename keeps it.
+    #[cfg(windows)]
+    if let Err(e) = livesync_engine::platform::windows::restrict_to_owner(tmp) {
+        drop(f);
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
     let done = share_with_folder_group(&f, path.parent(), root)
         .and_then(|()| fill(&mut f))
         .and_then(|()| {
@@ -185,7 +196,10 @@ fn write_private_dir(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         b.mode(0o700);
     }
-    b.create(dir)
+    b.create(dir)?;
+    #[cfg(windows)]
+    livesync_engine::platform::windows::restrict_to_owner(dir)?;
+    Ok(())
 }
 
 const HEADER: &str = "# lsync accounts and vaults. Passwords are not kept here: see `lsync account ls`.\n# `lsync account ...` and `lsync vault ...` edit this file and keep your comments.\n";
@@ -627,7 +641,7 @@ mod tests {
         std::fs::create_dir_all(&dirs.config).unwrap();
         std::fs::write(
             &path,
-            "# file header\n# second line\n\n# the home server\n[account.home]\nurl = \"https://couch.example.net\"\n\n# group note\n\n# work vault\n[vault.work]\naccount = \"home\"\ndatabase = \"work\"\nfolder = \"/srv/work\"\n\n# notes vault\n[vault.notes]\naccount = \"home\"\ndatabase = \"notes\"\nfolder = \"/srv/notes\"\n",
+            "# file header\n# second line\n\n# the home server\n[account.home]\nurl = \"https://couch.example.net\"\n\n# group note\n\n# work vault\n[vault.work]\naccount = \"home\"\ndatabase = \"work\"\nfolder = \"~/srv/work\"\n\n# notes vault\n[vault.notes]\naccount = \"home\"\ndatabase = \"notes\"\nfolder = \"~/srv/notes\"\n",
         )
         .unwrap();
         let mut f = ConfigFile::open(&path).unwrap();

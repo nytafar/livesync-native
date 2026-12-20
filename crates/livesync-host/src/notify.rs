@@ -21,7 +21,8 @@
 //!
 //! What is shown comes from [`Watch`], which only reads events, so tests feed
 //! it events and read its notices. A [`Notifier`] shows them: `notify-send`
-//! on Linux, `osascript` on macOS, or a test's fake.
+//! on Linux, `osascript` on macOS, a toast through Windows PowerShell on
+//! Windows, or a test's fake.
 
 use crate::protocol::{event, Event};
 use serde_json::Value;
@@ -362,7 +363,9 @@ pub fn spawn(
 }
 
 /// The desktop's own notifications: `notify-send` (freedesktop, over the
-/// session bus) on Linux, `osascript` on macOS.
+/// session bus) on Linux, `osascript` on macOS, and on Windows a toast
+/// that Windows PowerShell shows (as itself: an app needs a registered
+/// identity for toasts, and PowerShell has one on every Windows).
 #[derive(Debug, Default)]
 pub struct Desktop {
     warned: std::sync::atomic::AtomicBool,
@@ -375,7 +378,30 @@ impl Desktop {
 
     /// The command that shows `n`.
     pub fn command(n: &Notice) -> std::process::Command {
-        if cfg!(target_os = "macos") {
+        if cfg!(windows) {
+            // The text goes in the environment, never into the script.
+            let ps = std::env::var_os("SystemRoot")
+                .map(|r| std::path::PathBuf::from(r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+                .unwrap_or_else(|| "powershell.exe".into());
+            let mut c = std::process::Command::new(ps);
+            c.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                WINDOWS_TOAST,
+            ])
+            .env("LSYNC_NOTIFY_TITLE", &n.title)
+            .env("LSYNC_NOTIFY_BODY", &n.body);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                // CREATE_NO_WINDOW: never a console window for it.
+                c.creation_flags(0x0800_0000);
+            }
+            c
+        } else if cfg!(target_os = "macos") {
             let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
             let mut c = std::process::Command::new("osascript");
             c.arg("-e").arg(format!(
@@ -398,6 +424,18 @@ impl Desktop {
         }
     }
 }
+
+/// The toast, in Windows PowerShell: the title and the body from the
+/// environment, shown as Windows PowerShell (whose app identity every
+/// Windows has registered).
+pub const WINDOWS_TOAST: &str = "$ErrorActionPreference = 'Stop'; \
+[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]; \
+$x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+$t = $x.GetElementsByTagName('text'); \
+[void]$t.Item(0).AppendChild($x.CreateTextNode($env:LSYNC_NOTIFY_TITLE)); \
+[void]$t.Item(1).AppendChild($x.CreateTextNode($env:LSYNC_NOTIFY_BODY)); \
+$n = New-Object Windows.UI.Notifications.ToastNotification $x; \
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($n)";
 
 /// Run a notifier's command; warn once when it fails.
 fn run(mut c: std::process::Command, n: &Notice, warned: &std::sync::atomic::AtomicBool) {
@@ -430,8 +468,11 @@ impl Notifier for Desktop {
 /// `--` because the body may start with a file name such as `-u.md`, which
 /// an option parser like `notify-send`'s would take for an option), with
 /// `LSYNC_NOTIFY_KIND` (`safety-stop`, `upstream-stop`, `remote-locked`,
-/// `conflict`, `failing`), `LSYNC_NOTIFY_VAULT` and `LSYNC_NOTIFY_URGENCY`
-/// (`normal`, `critical`) set.
+/// `conflict`, `failing`), `LSYNC_NOTIFY_VAULT`, `LSYNC_NOTIFY_URGENCY`
+/// (`normal`, `critical`), and the text itself in `LSYNC_NOTIFY_TITLE` and
+/// `LSYNC_NOTIFY_BODY` set. A Windows batch file (`.cmd`, `.bat`) cannot be
+/// given an argument with a line break: it gets the title and the body with
+/// line breaks as spaces (the exact text is in the environment).
 #[derive(Debug)]
 pub struct Program {
     pub program: std::path::PathBuf,
@@ -447,10 +488,24 @@ impl Program {
     }
 
     pub fn command(&self, n: &Notice) -> std::process::Command {
+        let batch = cfg!(windows)
+            && self
+                .program
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+        let arg = |s: &str| {
+            if batch {
+                s.replace(['\r', '\n'], " ")
+            } else {
+                s.to_string()
+            }
+        };
         let mut c = std::process::Command::new(&self.program);
         c.arg("--")
-            .arg(&n.title)
-            .arg(&n.body)
+            .arg(arg(&n.title))
+            .arg(arg(&n.body))
+            .env("LSYNC_NOTIFY_TITLE", &n.title)
+            .env("LSYNC_NOTIFY_BODY", &n.body)
             .env("LSYNC_NOTIFY_KIND", n.kind)
             .env("LSYNC_NOTIFY_VAULT", n.vault.as_deref().unwrap_or(""))
             .env(
@@ -780,6 +835,55 @@ mod tests {
         let c = Program::new("notify-send".into()).command(&n);
         let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["--", "lsync: a conflict in notes", "-u.md\nSee `lsync status`."]);
+        let env: Vec<_> = c.get_envs().collect();
+        assert!(env.contains(&(
+            "LSYNC_NOTIFY_BODY".as_ref(),
+            Some("-u.md\nSee `lsync status`.".as_ref())
+        )));
+        // A batch file cannot take a line break in an argument (Windows).
+        let c = Program::new(r"C:\tools\notify.CMD".into()).command(&n);
+        let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let body = if cfg!(windows) {
+            "-u.md See `lsync status`."
+        } else {
+            "-u.md\nSee `lsync status`."
+        };
+        assert_eq!(args[2], body);
+    }
+
+    /// The toast script runs in Windows PowerShell up to showing the toast
+    /// (not shown here: it would stay in the user's notification centre).
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_toast_script_builds_its_toast() {
+        let n = Notice {
+            vault: None,
+            kind: "conflict",
+            title: "lsync: 'x' & $(y)".into(),
+            body: "a\nb".into(),
+            urgency: Urgency::Normal,
+        };
+        let mut c = Desktop::command(&n);
+        let shown = ".Show($n)";
+        let mut args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let script = args.pop().unwrap();
+        assert!(script.ends_with(shown));
+        let dry = format!(
+            "{}; if ($n.Content.InnerText -ne ($env:LSYNC_NOTIFY_TITLE + $env:LSYNC_NOTIFY_BODY)) {{ exit 3 }}",
+            &script[..script
+                .rfind("; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier")
+                .unwrap()]
+        );
+        let mut dry_run = std::process::Command::new(c.get_program());
+        dry_run.args(&args).arg(dry);
+        for (k, v) in c.get_envs() {
+            if let Some(v) = v {
+                dry_run.env(k, v);
+            }
+        }
+        let out = dry_run.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let _ = &mut c;
     }
 
     struct Fake(Mutex<Vec<Notice>>);
@@ -815,7 +919,15 @@ mod tests {
         };
         let c = Desktop::command(&n);
         let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        if cfg!(target_os = "macos") {
+        if cfg!(windows) {
+            assert!(c.get_program().to_string_lossy().ends_with("powershell.exe"));
+            assert_eq!(args.last().unwrap(), WINDOWS_TOAST);
+            // The text only in the environment, never in the script.
+            let env: Vec<_> = c.get_envs().collect();
+            assert!(env.contains(&("LSYNC_NOTIFY_BODY".as_ref(), Some("-a.md".as_ref()))));
+            assert!(env.contains(&("LSYNC_NOTIFY_TITLE".as_ref(), Some("lsync: \"x\"".as_ref()))));
+            assert!(!args.iter().any(|a| a.contains("-a.md")));
+        } else if cfg!(target_os = "macos") {
             assert_eq!(c.get_program(), "osascript");
             assert_eq!(
                 args[1],

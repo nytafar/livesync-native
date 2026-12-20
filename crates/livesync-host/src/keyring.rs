@@ -12,9 +12,17 @@
 //! use this item" after a new build), unless [`allow_prompts`] said a user
 //! at a terminal can answer it: never in the service.
 //!
+//! On Windows it is the Credential Manager: a generic credential with the
+//! target name `lsync:KEY` and the user name `KEY`, kept for this user on
+//! this machine (`CRED_PERSIST_LOCAL_MACHINE`, so it does not roam with a
+//! domain profile), the password as UTF-16 as Windows' own tools keep it.
+//! `cmdkey /list:lsync:KEY` shows it. It is there whenever the user is
+//! logged on, so it is never "locked"; the service runs in the user's
+//! logon session (a logon task), where it can read it.
+//!
 //! Elsewhere (Android, other systems) the store is unavailable.
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::secret::Secret;
 use crate::secret::{Availability, SecretError, SecretStore, StoreKind};
 
@@ -109,7 +117,32 @@ impl SecretStore for KeyringStore {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+impl SecretStore for KeyringStore {
+    fn kind(&self) -> StoreKind {
+        StoreKind::Keyring
+    }
+    fn location(&self) -> String {
+        "the Windows Credential Manager".into()
+    }
+    fn availability(&self) -> Availability {
+        windows::availability()
+    }
+    fn get(&self, key: &str) -> Result<Option<Secret>, SecretError> {
+        windows::get(key)
+    }
+    fn writable(&self) -> bool {
+        true
+    }
+    fn set(&self, key: &str, value: &Secret) -> Result<(), SecretError> {
+        windows::set(key, value)
+    }
+    fn delete(&self, key: &str) -> Result<bool, SecretError> {
+        windows::delete(key)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 impl SecretStore for KeyringStore {
     fn kind(&self) -> StoreKind {
         StoreKind::Keyring
@@ -376,6 +409,145 @@ mod macos {
             Ok(()) => Ok(true),
             Err(e) if e.code() == NOT_FOUND => Ok(false),
             Err(e) => Err(failed("deleting", e)),
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::{Availability, Secret, SecretError, SERVICE};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_NO_SUCH_LOGON_SESSION};
+    use windows_sys::Win32::Security::Credentials::{
+        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+    };
+
+    /// The target name a key is filed under.
+    pub fn target(key: &str) -> String {
+        format!("{SERVICE}:{key}")
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn failed(what: &str, e: std::io::Error) -> SecretError {
+        if e.raw_os_error() == Some(ERROR_NO_SUCH_LOGON_SESSION as i32) {
+            return SecretError::Unavailable(format!(
+                "the Credential Manager has no logon session here ({e}): this process does not run in the user's logon; keep the password in file:"
+            ));
+        }
+        SecretError::Failed(format!("the Credential Manager, {what}: {e}"))
+    }
+
+    /// The UTF-16 password a credential holds (as `cmdkey` and the Credential
+    /// Manager write it), or UTF-8 bytes another tool put there.
+    fn decode(blob: &[u8]) -> Option<String> {
+        if blob.len().is_multiple_of(2) {
+            let units: Vec<u16> = blob.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+            if let Ok(s) = String::from_utf16(&units) {
+                if !s.contains('\0') {
+                    return Some(s);
+                }
+            }
+        }
+        String::from_utf8(blob.to_vec()).ok()
+    }
+
+    pub fn availability() -> Availability {
+        // Reading an item that is not there opens the store without a secret.
+        match get("lsync-availability-probe") {
+            Ok(_) => Availability::Ready,
+            Err(e) => Availability::Unavailable(e.to_string()),
+        }
+    }
+
+    pub fn get(key: &str) -> Result<Option<Secret>, SecretError> {
+        let t = wide(&target(key));
+        let mut cred: *mut CREDENTIALW = null_mut();
+        // SAFETY: valid target name; `cred` is freed with CredFree below.
+        if unsafe { CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) } == 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                return Ok(None);
+            }
+            return Err(failed("reading", e));
+        }
+        // SAFETY: CredReadW returned a valid credential; the blob lives until CredFree.
+        let blob = unsafe {
+            let c = &*cred;
+            std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
+        };
+        unsafe { CredFree(cred as *const _) };
+        decode(&blob)
+            .map(|s| Some(Secret::new(s)))
+            .ok_or_else(|| SecretError::Failed(format!("the Credential Manager's password for {key:?} is not text")))
+    }
+
+    pub fn set(key: &str, value: &Secret) -> Result<(), SecretError> {
+        let mut t = wide(&target(key));
+        let mut user = wide(key);
+        let blob: Vec<u8> = value.expose().encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        // CRED_MAX_CREDENTIAL_BLOB_SIZE
+        if blob.len() > 5 * 512 {
+            return Err(SecretError::Failed(format!(
+                "the secret for {key:?} is longer than the Credential Manager keeps (1280 characters)"
+            )));
+        }
+        let mut c: CREDENTIALW = unsafe { std::mem::zeroed() };
+        c.Type = CRED_TYPE_GENERIC;
+        c.TargetName = t.as_mut_ptr();
+        c.UserName = user.as_mut_ptr();
+        c.CredentialBlobSize = blob.len() as u32;
+        c.CredentialBlob = blob.as_ptr() as *mut u8;
+        c.Persist = CRED_PERSIST_LOCAL_MACHINE;
+        // SAFETY: every pointer in `c` points into a buffer that outlives the call.
+        if unsafe { CredWriteW(&c, 0) } == 0 {
+            return Err(failed("storing", std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    pub fn delete(key: &str) -> Result<bool, SecretError> {
+        let t = wide(&target(key));
+        // SAFETY: valid target name.
+        if unsafe { CredDeleteW(t.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                return Ok(false);
+            }
+            return Err(failed("deleting", e));
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A real round trip through this user's Credential Manager, under
+        /// a key no one else uses, removed again at the end.
+        #[test]
+        fn credentials_round_trip_and_are_removed() {
+            let key = format!("lsync-test-{:016x}", rand::random::<u64>());
+            assert_eq!(get(&key).unwrap(), None);
+            set(&key, &Secret::new("pässwörd \u{1f511}")).unwrap();
+            assert_eq!(get(&key).unwrap().unwrap().expose(), "pässwörd \u{1f511}");
+            set(&key, &Secret::new("second")).unwrap();
+            assert_eq!(get(&key).unwrap().unwrap().expose(), "second");
+            assert!(delete(&key).unwrap());
+            assert!(!delete(&key).unwrap());
+            assert_eq!(get(&key).unwrap(), None);
+            assert!(matches!(availability(), Availability::Ready));
+        }
+
+        #[test]
+        fn blobs_decode_as_utf16_then_utf8() {
+            // UTF-16 first (what lsync and cmdkey write); an odd-length
+            // blob can only be another tool's UTF-8.
+            let utf16: Vec<u8> = "abcd".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            assert_eq!(decode(&utf16).as_deref(), Some("abcd"));
+            assert_eq!(decode("abc".as_bytes()).as_deref(), Some("abc"));
         }
     }
 }

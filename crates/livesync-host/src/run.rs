@@ -407,11 +407,14 @@ mod tests {
         );
     }
 
+    /// What makes `/x` absolute here: Windows wants a drive.
+    const ROOT: &str = if cfg!(windows) { "C:" } else { "" };
+
     fn cfg() -> RunConfig {
         RunConfig {
             id: "p1".into(),
-            vault_path: "/storage/emulated/0/Documents/Obsidian/v".into(),
-            state_dir: "/data/user/0/app/files/profiles/p1".into(),
+            vault_path: format!("{ROOT}/storage/emulated/0/Documents/Obsidian/v"),
+            state_dir: format!("{ROOT}/data/user/0/app/files/profiles/p1"),
             url: "https://couch.example.net".into(),
             database: "vault".into(),
             username: "u".into(),

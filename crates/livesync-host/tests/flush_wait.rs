@@ -15,7 +15,6 @@ use livesync_host::secret::SecretStores;
 use livesync_host::service::{ConfigSource, Service};
 use livesync_host::Host;
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -59,7 +58,7 @@ impl Fixture {
         std::fs::create_dir_all(&dirs.config).unwrap();
         let secrets = dirs.config.join("secrets.toml");
         std::fs::write(&secrets, "\"dev\" = \"pw\"\n").unwrap();
-        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).unwrap();
+        livesync_engine::platform::testutil::set_private(&secrets);
         std::fs::write(
             dirs.config_file(),
             format!("[account.dev]\nurl = \"{}\"\nusername = \"u\"\n\n{vaults}", mock.url),

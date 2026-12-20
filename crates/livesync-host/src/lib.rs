@@ -18,7 +18,6 @@
 
 pub mod cancel;
 pub mod config;
-#[cfg(unix)]
 pub mod control;
 pub mod edit;
 pub mod keyring;
@@ -88,9 +87,25 @@ pub fn toml_error(text: &str, message: &str, span: Option<std::ops::Range<usize>
             let before = &text[..r.start.min(text.len())];
             let line = before.matches('\n').count() + 1;
             let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
-            format!("line {line}, column {column}: {message}")
+            let this = text[r.start.min(text.len())..].split('\n').next().unwrap_or_default();
+            let this = format!("{}{this}", before.rsplit('\n').next().unwrap_or_default());
+            format!(
+                "line {line}, column {column}: {message}{}",
+                backslash_hint(message, &this)
+            )
         }
         None => message.to_string(),
+    }
+}
+
+/// For an escape error on a line with a backslash: how to write a Windows
+/// path in TOML, where `"C:\Users"` is an (invalid) escape.
+fn backslash_hint(message: &str, line: &str) -> &'static str {
+    let escape = ["escape", "unicode"].iter().any(|w| message.contains(w));
+    if escape && line.contains('\\') {
+        r#" (in a "string" a backslash starts an escape: write a path with / as in "C:/Users/me/Notes", or in single quotes as in 'C:\Users\me\Notes')"#
+    } else {
+        ""
     }
 }
 
@@ -164,6 +179,19 @@ pub fn explain_remote(e: &RemoteError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_windows_path_in_double_quotes_gets_a_hint() {
+        let text = "[vault.n]\nfolder = \"C:\\Users\\me\\Notes\"\n";
+        let e = toml::from_str::<toml::Table>(text).unwrap_err();
+        let m = toml_de_error(text, &e);
+        assert!(m.starts_with("line 2, column"), "{m}");
+        assert!(m.contains("single quotes"), "{m}");
+        let ok = "[vault.n]\nfolder = 'C:\\Users\\me\\Notes'\n";
+        assert!(toml::from_str::<toml::Table>(ok).is_ok());
+        let other = toml::from_str::<toml::Table>("a = = 1\n").unwrap_err();
+        assert!(!toml_de_error("a = = 1\n", &other).contains("single quotes"));
+    }
 
     #[test]
     fn serde_messages_lose_the_values_they_reject() {

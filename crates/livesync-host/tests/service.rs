@@ -2,11 +2,16 @@
 //! protocol over a real socket, the peer check, the socket directory's
 //! safety, reload of only the vaults that changed, pause and resume, and
 //! commands run for a client, alone and racing each other.
+//!
+//! On Windows the socket is a named pipe (see `control::windows`); the
+//! tests of the socket folder's modes have Windows twins below that test
+//! the pipe's own guarantees: its ACL, a squatted name, the lock.
 
 #[path = "../../livesync-engine/tests/common/mod.rs"]
 mod common;
 
 use common::{Mock, DB};
+use livesync_engine::platform::testutil;
 use livesync_engine::platform::LockFile;
 use livesync_host::config::Dirs;
 use livesync_host::control::{self, BindError, Client, ClientError, Policy};
@@ -17,6 +22,7 @@ use livesync_host::service::{Command, ConfigSource, Service};
 use livesync_host::Host;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,7 +64,7 @@ impl Fixture {
         std::fs::create_dir_all(&dirs.config).unwrap();
         let secrets = dirs.config.join("secrets.toml");
         std::fs::write(&secrets, "\"dev\" = \"pw\"\n\"other\" = \"pw\"\n").unwrap();
-        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).unwrap();
+        testutil::set_private(&secrets);
         Fixture { rt, mock, dir, dirs }
     }
 
@@ -137,8 +143,19 @@ fn subscribe(path: &Path) -> Arc<Mutex<Vec<Event>>> {
     seen
 }
 
+/// A plain connection to the socket (on Windows, the pipe), past the client.
+#[cfg(unix)]
+fn raw_connect(path: &Path) -> std::os::unix::net::UnixStream {
+    std::os::unix::net::UnixStream::connect(path).unwrap()
+}
+
+#[cfg(windows)]
+fn raw_connect(path: &Path) -> std::fs::File {
+    std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap()
+}
+
 fn raw_exchange(path: &Path, line: &str) -> Value {
-    let mut s = std::os::unix::net::UnixStream::connect(path).unwrap();
+    let mut s = raw_connect(path);
     s.write_all(line.as_bytes()).unwrap();
     s.write_all(b"\n").unwrap();
     let mut r = BufReader::new(s);
@@ -319,8 +336,16 @@ fn a_connection_from_another_user_is_refused() {
     // The service admits only uid N + 1 (as if it ran as another user): this
     // test's own connection is the other user's, checked through the real
     // peer credentials of the socket.
+    #[cfg(unix)]
     let other = Policy {
         uid: control::current_uid() + 1,
+        group: None,
+    };
+    // Windows: the service admits only LocalSystem; this test's process
+    // token is checked through `GetNamedPipeClientProcessId`.
+    #[cfg(windows)]
+    let other = Policy {
+        user: "S-1-5-18".into(),
         group: None,
     };
     let (path, stop) = f.serve(&svc, other);
@@ -334,6 +359,7 @@ fn a_connection_from_another_user_is_refused() {
     f.rt.block_on(svc.shutdown());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_socket_directory_is_private_and_held_by_one_service() {
     let d = tempfile::tempdir().unwrap();
@@ -609,6 +635,7 @@ fn params(vault: &str) -> CommandParams {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_socket_that_cannot_be_reached_is_no_service() {
     let d = tempfile::tempdir().unwrap();
@@ -668,9 +695,103 @@ fn a_panic_in_a_command_fails_it_and_restores_the_vault() {
     f.rt.block_on(svc.shutdown());
 }
 
+/// The Windows twin of the socket folder's test: the folder is made the
+/// user's alone, one service holds it (the lock and the pipe's first
+/// instance), a link or a shared folder is refused, a name someone else
+/// sits on is refused, and the pipe goes with the service.
+#[cfg(windows)]
+#[test]
+fn the_pipe_and_its_folder_are_private_and_held_by_one_service() {
+    let d = tempfile::tempdir().unwrap();
+    let run = d.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    testutil::set_world_readable(&run);
+    assert!(!testutil::is_owner_only(&run));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    let bound = control::bind(&run, &Policy::own_user()).unwrap();
+    assert!(testutil::is_owner_only(&run), "the folder is made private");
+    let pipe = bound.path().to_path_buf();
+    assert_eq!(pipe, control::socket_path(&run));
+    assert!(
+        pipe.to_string_lossy().starts_with(r"\\.\pipe\lsync."),
+        "{}",
+        pipe.display()
+    );
+    // A second service on the same folder is refused, naming the holder.
+    match control::bind(&run, &Policy::own_user()) {
+        Err(e @ BindError::Running { .. }) => assert!(e.to_string().contains("already running"), "{e}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("a second service bound the pipe"),
+    }
+    drop(bound);
+    assert!(
+        Client::connect(&pipe).unwrap().is_none(),
+        "the pipe goes with the service"
+    );
+    assert!(LockFile::try_acquire(&run.join(control::LOCK_NAME)).is_ok());
+
+    // A link (a junction) in place of the folder is refused.
+    let link = d.path().join("link");
+    testutil::symlink_dir(&run, &link).unwrap();
+    assert!(matches!(
+        control::bind(&link, &Policy::own_user()),
+        Err(BindError::Unsafe(_))
+    ));
+    // A wider folder that holds other files is not tightened, but refused.
+    let shared = d.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("notes.txt"), "x").unwrap();
+    testutil::set_world_readable(&shared);
+    assert!(matches!(
+        control::bind(&shared, &Policy::own_user()),
+        Err(BindError::Unsafe(_))
+    ));
+    assert!(!testutil::is_owner_only(&shared));
+    // Someone else sits on the pipe's name (any process may create a pipe
+    // by any name): the service refuses to start rather than share it.
+    let squat = d.path().join("squat");
+    let name = control::socket_path(&squat);
+    let _squatter = tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&name)
+        .unwrap();
+    match control::bind(&squat, &Policy::own_user()) {
+        Err(e @ BindError::Running { .. }) => assert!(e.to_string().contains("another process"), "{e}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("bound a pipe someone else holds"),
+    }
+}
+
+/// A pipe this user may not open is no service, not an error.
+#[cfg(windows)]
+#[test]
+fn a_pipe_that_cannot_be_opened_is_no_service() {
+    use livesync_engine::platform::windows::{current_user, SecurityDescriptor};
+    let d = tempfile::tempdir().unwrap();
+    let name = control::socket_path(&d.path().join("closed"));
+    let me = current_user().unwrap().to_string_sid();
+    let sd = SecurityDescriptor::from_sddl(&format!("D:P(D;;FA;;;{me})")).unwrap();
+    let mut attrs = sd.attributes();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = rt.enter();
+    // SAFETY: the attributes point at `sd`, alive for the call.
+    let _closed = unsafe {
+        tokio::net::windows::named_pipe::ServerOptions::new()
+            .create_with_security_attributes_raw(&name, (&mut attrs as *mut _) as *mut std::ffi::c_void)
+    }
+    .unwrap();
+    let r = Client::connect(&name);
+    assert!(matches!(r, Ok(None)), "{:?}", r.err());
+    // No pipe at all: no service either.
+    let none = control::socket_path(&d.path().join("none"));
+    assert!(Client::connect(&none).unwrap().is_none());
+}
+
 /// A fake service at `dir/control.sock` that reads requests and answers
 /// only `hello` (as a live service does while a command runs), and the
 /// command after `answer_after`, or never.
+#[cfg(unix)]
 fn fake_service(dir: &Path, answer_after: Option<Duration>) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -710,6 +831,68 @@ fn fake_service(dir: &Path, answer_after: Option<Duration>) -> PathBuf {
             }
         }
     });
+    path
+}
+
+/// The fake service on Windows: the same, on a named pipe.
+#[cfg(windows)]
+fn fake_service(dir: &Path, answer_after: Option<Duration>) -> PathBuf {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    std::fs::create_dir_all(dir).unwrap();
+    let path = control::socket_path(dir);
+    let name = path.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let server = tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&name)
+                .unwrap();
+            ready_tx.send(()).unwrap();
+            server.connect().await.unwrap();
+            let (r, mut w) = tokio::io::split(server);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            tokio::spawn(async move {
+                let mut lines = tokio::io::BufReader::new(r).lines();
+                while let Ok(Some(l)) = lines.next_line().await {
+                    if tx.send(l).is_err() {
+                        return;
+                    }
+                }
+            });
+            let t0 = Instant::now();
+            let mut held: Option<Value> = None;
+            loop {
+                match tokio::time::timeout(Duration::from_millis(20), rx.recv()).await {
+                    Ok(None) => return,
+                    Ok(Some(line)) => {
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        if req["method"] == "hello" {
+                            if answer_after.is_some() {
+                                let out = json!({"v": 1, "id": req["id"], "result": {"protocol": 1}});
+                                let _ = w.write_all(format!("{out}\n").as_bytes()).await;
+                            }
+                        } else {
+                            held = Some(req["id"].clone());
+                        }
+                    }
+                    Err(_) => {}
+                }
+                if let (Some(after), Some(id)) = (answer_after, &held) {
+                    if t0.elapsed() >= after {
+                        let out = json!({"v": 1, "id": id, "result": {"done": true}});
+                        let _ = w.write_all(format!("{out}\n").as_bytes()).await;
+                        held = None;
+                    }
+                }
+            }
+        });
+    });
+    ready_rx.recv().unwrap();
     path
 }
 

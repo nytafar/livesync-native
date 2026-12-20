@@ -30,7 +30,11 @@ impl Machine {
 
     fn profile(&self, name: &str, text: &str) -> PathBuf {
         let p = self.dirs.config.join(format!("{name}.toml"));
-        std::fs::write(&p, text.replace("@ROOT@", &self.root.display().to_string())).unwrap();
+        std::fs::write(
+            &p,
+            text.replace("@ROOT@", &self.root.display().to_string().replace('\\', "/")),
+        )
+        .unwrap();
         p
     }
 

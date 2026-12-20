@@ -97,7 +97,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let real = d.path().join("real");
         std::fs::create_dir(&real).unwrap();
-        std::os::unix::fs::symlink(&real, d.path().join("link")).unwrap();
+        livesync_engine::platform::testutil::symlink_dir(&real, &d.path().join("link")).unwrap();
         assert!(paths_overlap(
             &d.path().join("link").display().to_string(),
             &real.join("inner").display().to_string()

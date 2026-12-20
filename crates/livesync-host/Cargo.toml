@@ -6,6 +6,7 @@ version.workspace = true
 description = "Hosts LiveSync vaults: accounts and vaults config, secret stores, one supervisor per vault"
 
 [dependencies]
+xxhash-rust = { version = "0.8.19", features = ["xxh64"] }
 livesync-engine = { version = "0.1.0", path = "../livesync-engine" }
 livesync-model = { version = "0.1.0", path = "../livesync-model" }
 livesync-remote = { version = "0.1.0", path = "../livesync-remote" }
@@ -25,6 +26,18 @@ libc = "0.2"
 # musl builds keep working), and the macOS Keychain.
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "5.2", default-features = false, features = ["rt-tokio-crypto-rust"] }
+
+# The keyring store and the control pipe on Windows: Credential Manager,
+# named pipes, process tokens.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3.7", default-features = false }
