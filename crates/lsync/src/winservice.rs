@@ -28,7 +28,7 @@
 /// a failure, as `RestartSec=10` and `ThrottleInterval` do elsewhere.
 pub const RESTART_SECS: u64 = 10;
 use anyhow::{anyhow, Context, Result};
-use livesync_engine::platform::windows::{current_user, local_timestamp, named_mutex, wide, NamedMutexError};
+use livesync_engine::platform::windows::{current_user, named_mutex, wide, NamedMutexError};
 use std::io::Write;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
@@ -131,11 +131,23 @@ unsafe extern "system" fn on_console(kind: u32) -> i32 {
     1
 }
 
-/// A line in the log, with the time.
+/// A line in the log, with the time in UTC as `lsync serve`'s own lines
+/// have it, so the two read in order.
 fn note(log: &Path, msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
-        let _ = writeln!(f, "{} lsync service: {msg}", local_timestamp());
+        let _ = writeln!(f, "{} lsync service: {msg}", utc_timestamp());
     }
+}
+
+/// Now, as `2026-01-31T12:00:00.000Z`.
+fn utc_timestamp() -> String {
+    // SAFETY: SYSTEMTIME is plain data; GetSystemTime fills it.
+    let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTime(&mut t) };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
 }
 
 /// Move a large log aside (one old log kept).
@@ -361,6 +373,17 @@ pub fn show_log(log: &Path, lines: usize, follow: bool) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_supervisor_logs_in_utc_as_serve_does() {
+        let t = utc_timestamp();
+        // 2026-01-31T12:00:00.000Z
+        assert_eq!(t.len(), 24, "{t}");
+        assert!(
+            t.ends_with('Z') && t.as_bytes()[10] == b'T' && t.as_bytes()[19] == b'.',
+            "{t}"
+        );
+    }
 
     #[test]
     fn the_log_moves_aside_only_when_large() {
