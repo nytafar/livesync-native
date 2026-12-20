@@ -1,0 +1,4 @@
+# The Windows build links the C runtime in, so lsync.exe runs on a Windows
+# without the Visual C++ redistributable (as the Linux builds are static).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

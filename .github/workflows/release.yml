@@ -1,7 +1,8 @@
-# Release on a pushed tag v*: the signed sideload APK, lsync for five targets
-# plus a universal macOS binary, install.sh, SHA256SUMS and short notes, as a
-# GitHub Release. AGENTS.md "Releasing". The AUR package, the Homebrew formula
-# and the Docker image are published by hand from pkg/ (pkg/README.md).
+# Release on a pushed tag v*: the signed sideload APK, lsync for six targets
+# (Windows as a .zip, its C runtime linked in: .cargo/config.toml) plus a
+# universal macOS binary, install.sh, SHA256SUMS and short notes, as a GitHub
+# Release. AGENTS.md "Releasing". The AUR package, the Homebrew formula and
+# the Docker image are published by hand from pkg/ (pkg/README.md).
 #
 # workflow_dispatch builds the same assets into a draft release (no tag is
 # created until the draft is published), for testing the pipeline; it may
@@ -97,8 +98,12 @@ jobs:
           - { target: aarch64-apple-darwin, os: macos-latest, via: cargo }
           - { target: x86_64-apple-darwin, os: macos-latest, via: cargo }
           - { target: aarch64-linux-android, os: ubuntu-latest, via: ndk }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, via: cargo }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     env:
       LSYNC_RELEASE_VERSION: ${{ needs.version.outputs.version }}
       TARGET: ${{ matrix.target }}
@@ -132,13 +137,14 @@ jobs:
             ndk)      cargo ndk -t arm64-v8a -P 30 build --release --locked -p lsync ;;
           esac
           bin=target/$TARGET/release/lsync
+          if [[ "$TARGET" == *-windows-* ]]; then bin=$bin.exe; fi
           file "$bin"
           case "$TARGET" in
             *-linux-musl)
               file "$bin" | grep -Eq 'statically linked|static-pie linked' || { echo "::error::$bin is not static"; exit 1; } ;;
           esac
           case "$TARGET" in
-            x86_64-unknown-linux-musl|aarch64-apple-darwin) "$bin" --version ;;
+            x86_64-unknown-linux-musl|aarch64-apple-darwin|x86_64-pc-windows-msvc) "$bin" --version ;;
             x86_64-apple-darwin) arch -x86_64 "$bin" --version || echo "no Rosetta here; not run" ;;
           esac
           scripts/ci/pack-cli.sh "$bin" "$TARGET" "$LSYNC_RELEASE_VERSION" dist
@@ -285,8 +291,8 @@ jobs:
           {
             echo "## lsync and LiveSync for Android $VERSION"
             echo
-            echo "- **lsync:** \`lsync-$VERSION-<target>.tar.gz\` for Linux x86_64 and aarch64 (static, musl), macOS (universal, and arm64 and x86_64 alone), and Android aarch64 (Termux)."
-            echo "- **Install:** \`sh install.sh --version $VERSION\` downloads the archive for this machine, checks it against SHA256SUMS and installs into ~/.local/bin (see the README for the AUR, Homebrew and Docker)."
+            echo "- **lsync:** \`lsync-$VERSION-<target>.tar.gz\` for Linux x86_64 and aarch64 (static, musl), macOS (universal, and arm64 and x86_64 alone), and Android aarch64 (Termux); \`lsync-$VERSION-x86_64-pc-windows-msvc.zip\` for Windows x86_64."
+            echo "- **Install:** \`sh install.sh --version $VERSION\` downloads the archive for this machine, checks it against SHA256SUMS and installs into ~/.local/bin (see the README for the AUR, Homebrew and Docker). On Windows, unpack the .zip and put \`lsync.exe\` on PATH (README, \"Windows\")."
             echo "- **App:** \`$apk\` (versionName $VERSION, versionCode $CODE). $apk_line"
             echo "- **Checksums:** \`sha256sum -c SHA256SUMS\`"
             echo

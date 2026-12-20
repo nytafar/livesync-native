@@ -1,4 +1,4 @@
-# The repo's gate (AGENTS.md "Gate") on Linux and macOS, the Android gate
+# The repo's gate (AGENTS.md "Gate") on Linux, macOS and Windows, the Android gate
 # (scripts/build-apk.sh: JVM unit tests, lint, assembleRelease), unsigned, and
 # the universal macOS binary the release builds (scripts/ci/macos-universal.sh).
 name: CI
@@ -26,10 +26,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
     steps:
+      # The files as committed (LF): the golden vectors and fixtures are
+      # compared byte for byte, and lsync leaves CRLF in a vault untouched.
+      - name: No line-ending conversion
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
       - name: Rust toolchain
         run: |
@@ -42,6 +50,15 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --no-fail-fast
+      # The release's Windows packing (scripts/ci/pack-cli.sh), on this build.
+      - name: Windows .zip
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          zip=$(scripts/ci/pack-cli.sh target/debug/lsync.exe x86_64-pc-windows-msvc "ci-$GITHUB_SHA" dist)
+          python -m zipfile -l "$zip"
+          python -m zipfile -e "$zip" unpacked
+          "unpacked/lsync-ci-$GITHUB_SHA-x86_64-pc-windows-msvc/lsync.exe" --version
 
   macos-universal:
     name: macos universal binary

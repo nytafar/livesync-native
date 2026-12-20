@@ -1414,6 +1414,11 @@ pub fn install(ctx: &Ctx, o: &InstallOpts) -> Result<Vec<String>> {
     if ctx.manager != Manager::SystemdSystem && (o.run_as.is_some() || o.group.is_some()) {
         bail!("--run-as and --group are for the system service (`lsync service install --system`)");
     }
+    if o.linger && ctx.manager == Manager::TaskScheduler {
+        bail!(
+            "--linger is for a systemd user service; on Windows the task starts at your logon, and there is no service without one"
+        );
+    }
     if o.linger && ctx.manager != Manager::SystemdUser {
         bail!("--linger is for a systemd user service; a system service starts at boot anyway");
     }
@@ -3542,7 +3547,10 @@ mod task_tests {
             },
         )
         .unwrap_err();
-        assert!(e.to_string().contains("--linger"), "{e}");
+        assert!(
+            e.to_string().contains("--linger") && e.to_string().contains("logon"),
+            "{e}"
+        );
         let e = install(
             &c,
             &InstallOpts {
