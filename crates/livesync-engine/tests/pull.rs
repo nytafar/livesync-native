@@ -594,9 +594,7 @@ fn since_of(engine: &Engine) -> Option<String> {
 /// True when the current user can still read a file after `chmod 000`
 /// (root), which makes the permission-based checks meaningless.
 fn chmod_000_is_ignored(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
-    std::fs::File::open(path).is_ok()
+    livesync_engine::platform::testutil::unreadable_is_ignored(path)
 }
 
 // Item 1: a per-file I/O error defers that file only; the rest of the batch

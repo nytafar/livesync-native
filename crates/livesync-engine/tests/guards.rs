@@ -321,19 +321,24 @@ async fn an_obsidian_vault_with_the_plugin_enabled_is_refused_two_way() {
     assert!(env.pushed("mine.md"));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn an_unreadable_dot_folder_refuses_by_name_without_blaming_the_plugin() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new().await;
     env.write("mine.md", b"local");
     let s = env.vault().join(".snapshots");
     std::fs::create_dir_all(s.join("1")).unwrap();
-    std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Windows looks a name up in a folder it may not list (bypass traverse
+    // checking), so an absent plugin folder is found absent and nothing is
+    // unchecked. The guard is blind there only when something is behind the
+    // denial: a `plugins/obsidian-livesync` it cannot look at.
+    if cfg!(windows) {
+        std::fs::create_dir_all(s.join("plugins/obsidian-livesync")).unwrap();
+    }
+    livesync_engine::platform::testutil::set_unreadable(&s);
     // Root reads anything; the check is moot there.
     let blocked = std::fs::read_dir(&s).is_err();
     let r = env.engine_with(|_| {}).sync_once().await.map(|_| ());
-    std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o755)).unwrap();
+    livesync_engine::platform::testutil::set_normal(&s);
     if !blocked {
         return;
     }

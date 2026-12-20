@@ -126,6 +126,15 @@ fn wants_write_access(e: &io::Error) -> bool {
     }
 }
 
+/// Windows: a lock on a marker byte past the end of the file, not on the
+/// whole file, so the holder record stays readable while the lock is held
+/// (`windows::try_lock_marker`).
+#[cfg(windows)]
+fn try_lock(file: &File) -> Result<(), Option<io::Error>> {
+    super::windows::try_lock_marker(file)
+}
+
+#[cfg(not(windows))]
 fn try_lock(file: &File) -> Result<(), Option<io::Error>> {
     match file.try_lock() {
         Ok(()) => Ok(()),
@@ -160,11 +169,11 @@ impl LockFile {
     /// engine creates a new file and locks that. `true` where the platform
     /// has no file identity.
     pub fn is_current(&self) -> bool {
-        let held = self._file.metadata().ok();
-        let named = fs::metadata(&self.path).ok();
-        match (held.as_ref().and_then(super::file_id), named.as_ref()) {
-            (Some(h), Some(n)) => super::file_id(n) == Some(h),
-            (Some(_), None) => false,
+        let held = super::open_file_id(&self._file);
+        let named = fs::metadata(&self.path).is_ok();
+        match (held, named) {
+            (Some(h), true) => super::path_file_id_followed(&self.path) == Some(h),
+            (Some(_), false) => false,
             (None, _) => true,
         }
     }
@@ -357,9 +366,9 @@ mod tests {
 
     /// A lock whose file was removed (macOS cleans `/tmp`) or replaced (a
     /// sync tool renamed a copy in) no longer counts, and a fresh
-    /// acquisition locks the file the path names now. Unix only: elsewhere
-    /// there is no file identity and `is_current` is always true.
-    #[cfg(unix)]
+    /// acquisition locks the file the path names now. Windows cannot remove
+    /// or replace an open file unless it was opened to allow that, which a
+    /// lock file is (std opens with every share mode).
     #[test]
     fn a_removed_or_replaced_lock_file_is_noticed() {
         let d = tempfile::tempdir().unwrap();

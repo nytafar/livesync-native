@@ -23,8 +23,19 @@ pub struct FsRules {
     pub forbidden: Vec<char>,
     /// Control characters (U+0001..U+001F, U+007F) are refused.
     pub control_chars_forbidden: bool,
-    /// Longest file name, in bytes.
+    /// Longest file name, in bytes (UTF-16 code units where
+    /// `name_limit_utf16`).
     pub max_name_bytes: usize,
+    /// Win32's own name rules, whatever the filesystem: no DOS device name
+    /// (`CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9`, also with
+    /// an extension) and no name ending in a dot or a space, which Win32
+    /// strips (so `a.` would silently be `a`). Windows only.
+    #[serde(default)]
+    pub win32_names: bool,
+    /// The name limit counts UTF-16 code units, not bytes (NTFS, ReFS and
+    /// exFAT under Windows: 255 units).
+    #[serde(default)]
+    pub name_limit_utf16: bool,
 }
 
 impl FsRules {
@@ -36,6 +47,8 @@ impl FsRules {
             forbidden: vec![],
             control_chars_forbidden: false,
             max_name_bytes: 255,
+            win32_names: false,
+            name_limit_utf16: false,
         }
     }
 
@@ -47,6 +60,23 @@ impl FsRules {
             forbidden: PROBED_CHARS.to_vec(),
             control_chars_forbidden: true,
             max_name_bytes: 255,
+            win32_names: false,
+            name_limit_utf16: false,
+        }
+    }
+
+    /// What Windows holds on NTFS: case-insensitive (but case-preserving),
+    /// the Win32 characters, device names and trailing dots and spaces
+    /// refused, 255 UTF-16 units a name.
+    pub fn windows() -> Self {
+        FsRules {
+            case_insensitive: true,
+            normalization_insensitive: false,
+            forbidden: PROBED_CHARS.to_vec(),
+            control_chars_forbidden: true,
+            max_name_bytes: 255,
+            win32_names: true,
+            name_limit_utf16: true,
         }
     }
 
@@ -102,16 +132,60 @@ impl FsRules {
             let list: Vec<String> = bad.iter().map(|c| format!("{c:?}")).collect();
             return Some(format!("contains {} (not allowed on this filesystem)", list.join(" ")));
         }
-        if let Some(seg) = rel.split('/').find(|s| s.len() > self.max_name_bytes) {
+        let len = |s: &str| {
+            if self.name_limit_utf16 {
+                s.encode_utf16().count()
+            } else {
+                s.len()
+            }
+        };
+        if let Some(seg) = rel.split('/').find(|s| len(s) > self.max_name_bytes) {
+            let unit = if self.name_limit_utf16 { "UTF-16 units" } else { "bytes" };
             return Some(format!(
-                "name {:?}… is {} bytes (this filesystem allows {})",
+                "name {:?}… is {} {unit} (this filesystem allows {})",
                 seg.chars().take(20).collect::<String>(),
-                seg.len(),
+                len(seg),
                 self.max_name_bytes
             ));
         }
+        if self.win32_names {
+            for seg in rel.split('/') {
+                if let Some(dev) = win32_device_name(seg) {
+                    return Some(format!("name {seg:?} is the device name {dev}, which Windows reserves"));
+                }
+                if seg.ends_with('.') || seg.ends_with(' ') {
+                    return Some(format!(
+                        "name {seg:?} ends in a dot or a space, which Windows drops from a name"
+                    ));
+                }
+            }
+        }
         None
     }
+}
+
+/// The DOS device name `seg` stands for on Windows, if any: the part before
+/// the first dot (trailing spaces ignored), case-insensitively, is one of
+/// `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9` (also with a
+/// superscript 1, 2 or 3, which Windows treats as a digit there).
+pub fn win32_device_name(seg: &str) -> Option<String> {
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
+    let up = stem.to_ascii_uppercase();
+    let mut chars = up.chars();
+    let head: String = chars.by_ref().take(3).collect();
+    let tail: String = chars.collect();
+    let reserved = match head.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => tail.is_empty(),
+        "COM" | "LPT" => {
+            let mut t = tail.chars();
+            matches!(
+                (t.next(), t.next()),
+                (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+            )
+        }
+        _ => false,
+    };
+    reserved.then_some(up)
 }
 
 fn exists(p: &Path) -> bool {
@@ -126,7 +200,10 @@ fn probe_in(dir: &Path) -> io::Result<FsRules> {
     let normalization_insensitive = exists(&dir.join("nfd-\u{e9}.txt"));
     let mut forbidden = Vec::new();
     for c in PROBED_CHARS {
-        if fs::write(dir.join(format!("c{c}c.txt")), b"x").is_err() {
+        // Taken only when the name comes back as written: on Windows
+        // `c:c.txt` succeeds but writes the stream `c.txt` of a file `c`.
+        let name = format!("c{c}c.txt");
+        if fs::write(dir.join(&name), b"x").is_err() || !listed(dir, &name) {
             forbidden.push(c);
         }
     }
@@ -146,7 +223,18 @@ fn probe_in(dir: &Path) -> io::Result<FsRules> {
         forbidden,
         control_chars_forbidden,
         max_name_bytes: max_name_bytes.max(64),
+        // Win32's rules hold on every filesystem under Windows, and are not
+        // probed: writing `CON` opens the console.
+        win32_names: cfg!(windows),
+        name_limit_utf16: cfg!(windows),
     })
+}
+
+/// Whether `dir` lists an entry named exactly `name`.
+fn listed(dir: &Path, name: &str) -> bool {
+    fs::read_dir(dir)
+        .map(|rd| rd.flatten().any(|e| e.file_name() == std::ffi::OsStr::new(name)))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -161,9 +249,15 @@ mod tests {
         fs::write(d.path().join("Fold.txt"), b"x").unwrap();
         assert_eq!(r.case_insensitive, exists(&d.path().join("fold.txt")));
         fs::remove_file(d.path().join("Fold.txt")).unwrap();
-        // Linux (tmpfs/ext4/btrfs) and macOS (APFS) take every probed character.
-        assert!(r.forbidden.is_empty());
-        assert!(r.max_name_bytes >= 255);
+        if cfg!(windows) {
+            // NTFS under Win32: every probed character refused (':' too,
+            // which would make a stream), Win32's names, 255 UTF-16 units.
+            assert_eq!(r, FsRules::windows());
+        } else {
+            // Linux (tmpfs/ext4/btrfs) and macOS (APFS) take every probed character.
+            assert!(r.forbidden.is_empty());
+            assert!(r.max_name_bytes >= 255);
+        }
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0, "scratch removed");
     }
 
@@ -194,6 +288,58 @@ mod tests {
             assert_eq!(r.normalization_insensitive, exists(&d.path().join(nfc)), "{nfc}");
             fs::remove_file(d.path().join(nfd)).unwrap();
         }
+    }
+
+    #[test]
+    fn windows_names() {
+        let w = FsRules::windows();
+        for bad in [
+            "CON",
+            "con.md",
+            "Notes/nul.txt",
+            "a/AUX/b.md",
+            "COM1.md",
+            "lpt9",
+            "COM\u{b9}.md",
+            "CON .md",
+            "dot.",
+            "a/trailing /b.md",
+            "space .md ",
+        ] {
+            assert!(w.unwritable_reason(bad).is_some(), "{bad}");
+        }
+        for ok in [
+            "CONSOLE.md",
+            "com10.md",
+            "nul-check.md",
+            "a.b.md",
+            ".hidden",
+            "Notes/#tag.md",
+            "x/LPT.md",
+        ] {
+            assert!(w.unwritable_reason(ok).is_none(), "{ok}");
+        }
+        assert!(w.unwritable_reason("a:b.md").unwrap().contains("':'"));
+        assert!(
+            w.unwritable_reason("a\\b.md").is_some(),
+            "a backslash is a separator on Windows"
+        );
+        // 255 UTF-16 units a name: 200 CJK characters (600 bytes) fit.
+        assert!(w.unwritable_reason(&"\u{6f22}".repeat(200)).is_none());
+        assert!(w.unwritable_reason(&"x".repeat(256)).is_some());
+        // Elsewhere device names are ordinary names.
+        assert!(FsRules::permissive().unwritable_reason("CON.md").is_none());
+        assert!(FsRules::fat().unwritable_reason("nul.md").is_none());
+        assert!(FsRules::fat().unwritable_reason("dot.").is_none());
+    }
+
+    /// Rules recorded in an index before these fields existed read back
+    /// without them.
+    #[test]
+    fn older_recorded_rules_still_read() {
+        let old = r#"{"case_insensitive":true,"normalization_insensitive":true,"forbidden":[":"],"control_chars_forbidden":true,"max_name_bytes":255}"#;
+        let r: FsRules = serde_json::from_str(old).unwrap();
+        assert!(!r.win32_names && !r.name_limit_utf16);
     }
 
     #[test]

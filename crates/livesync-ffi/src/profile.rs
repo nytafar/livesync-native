@@ -196,7 +196,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let real = d.path().join("real");
         std::fs::create_dir(&real).unwrap();
-        std::os::unix::fs::symlink(&real, d.path().join("link")).unwrap();
+        livesync_engine::platform::testutil::symlink_dir(&real, &d.path().join("link")).unwrap();
         assert!(paths_overlap(
             &d.path().join("link").display().to_string(),
             &real.join("inner").display().to_string()
@@ -212,11 +212,14 @@ mod tests {
         ));
     }
 
+    /// What makes `/x` absolute here: Windows wants a drive.
+    const ROOT: &str = if cfg!(windows) { "C:" } else { "" };
+
     fn cfg() -> ProfileConfig {
         ProfileConfig {
             id: "p1".into(),
-            vault_path: "/storage/emulated/0/Documents/Obsidian/v".into(),
-            state_dir: "/data/user/0/app/files/profiles/p1".into(),
+            vault_path: format!("{ROOT}/storage/emulated/0/Documents/Obsidian/v"),
+            state_dir: format!("{ROOT}/data/user/0/app/files/profiles/p1"),
             url: "https://couch.example.net".into(),
             database: "vault".into(),
             username: "u".into(),

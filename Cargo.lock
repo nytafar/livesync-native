@@ -1324,6 +1324,7 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "unicode-normalization",
+ "windows-sys 0.61.2",
  "xxhash-rust",
 ]
 
@@ -1370,6 +1371,8 @@ dependencies = [
  "toml",
  "toml_edit",
  "tracing",
+ "windows-sys 0.61.2",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -1461,6 +1464,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -95,13 +95,24 @@ fn exe() -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn eperm() -> io::Error {
         io::Error::from_raw_os_error(libc::EPERM)
     }
+    #[cfg(unix)]
     fn eacces() -> io::Error {
         io::Error::from_raw_os_error(libc::EACCES)
     }
+    /// Windows: `ERROR_ACCESS_DENIED`, its one permission error.
+    #[cfg(windows)]
+    fn eacces() -> io::Error {
+        io::Error::from_raw_os_error(5)
+    }
 
+    /// Unix only: `EPERM` is an errno, and the privacy block it stands for
+    /// is macOS's (`PRIVACY_EPERM` is false on Windows, where no such
+    /// block exists).
+    #[cfg(unix)]
     #[test]
     fn eperm_on_macos_is_a_privacy_block_with_the_way_out() {
         let vault = Path::new("/Users/u/Documents/Notes");
@@ -128,9 +139,14 @@ mod tests {
         assert!(msg.contains("no access to the vault folder /srv/notes"), "{msg}");
         assert!(!msg.contains("Full Disk Access"), "{msg}");
         // EPERM elsewhere (a FUSE layer, a security module) is no privacy block.
-        let msg = no_access_on(vault, &eperm(), false, "lsync").unwrap();
-        assert!(!msg.contains("Full Disk Access"), "{msg}");
-        assert!(!describe_on(&eperm(), false, "lsync").contains("Full Disk Access"));
+        #[cfg(unix)]
+        {
+            let msg = no_access_on(vault, &eperm(), false, "lsync").unwrap();
+            assert!(!msg.contains("Full Disk Access"), "{msg}");
+            assert!(!describe_on(&eperm(), false, "lsync").contains("Full Disk Access"));
+        }
+        // Windows: access denied is no access, never a privacy block.
+        assert!(!describe_on(&eacces(), crate::platform::PRIVACY_EPERM, "lsync").contains("Full Disk Access"));
     }
 
     #[test]

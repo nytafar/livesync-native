@@ -86,7 +86,7 @@ impl RenamePairer {
 }
 
 fn identity(p: &Path) -> Option<FileId> {
-    std::fs::symlink_metadata(p).ok().as_ref().and_then(super::file_id)
+    super::path_file_id(p)
 }
 
 type Pairer = Arc<Mutex<RenamePairer>>;
@@ -391,10 +391,7 @@ mod tests {
         let real = d.path().join("real");
         std::fs::create_dir(&real).unwrap();
         let link = d.path().join("link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        #[cfg(not(unix))]
-        let link = real.clone();
+        crate::platform::testutil::symlink_dir(&real, &link).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut w = NotifyWatcher::new(tx).unwrap();
         w.watch_dir(&link).unwrap();

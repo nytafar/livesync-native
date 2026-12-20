@@ -17,6 +17,11 @@
 //!   - Other Unix (macOS): flock on a file in `/var/tmp`. Not `/tmp`, which
 //!     macOS's periodic `clean-tmps` empties of files untouched for three
 //!     days, even while a long-running holder still has them locked.
+//!   - Windows: a named mutex in the `Global\` namespace, which spans every
+//!     session and user of the machine. The name is taken while any handle
+//!     to it is open, and the kernel closes the handles of a process that
+//!     dies. A mutex another user created cannot even be opened
+//!     (`ERROR_ACCESS_DENIED`), which counts as busy too.
 //!   - Elsewhere: none.
 //!
 //! The host lock is keyed twice: by the folder's (device, inode) and by its
@@ -90,12 +95,18 @@ pub(crate) struct HostLock {
 enum Held {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Socket(std::os::unix::net::UnixDatagram),
+    #[cfg(windows)]
+    Mutex(super::windows::NamedMutex),
+    #[cfg_attr(windows, allow(dead_code))]
     File(LockFile),
 }
 
 /// Lock the vault folder `vault` (canonical) with `lock_file` at its root.
 /// `flock: false` behaves as if flock failed with ENOSYS, as on Android's
 /// shared storage, so that path runs in tests on any machine.
+// The refusal carries the holder's record by value; Windows' larger
+// `PathBuf` puts it past clippy's size limit there. Taken once per engine.
+#[cfg_attr(windows, allow(clippy::result_large_err))]
 pub fn lock_vault(vault: &Path, lock_file: &Path, holder: &Holder, flock: bool) -> Result<VaultLock, VaultLockError> {
     let file_lock = |p: &Path| {
         if flock {
@@ -134,6 +145,7 @@ fn simulated_no_flock(p: &Path) -> Result<LockFile, LockError> {
 type FileLockFn<'a> = &'a dyn Fn(&Path) -> Result<LockFile, LockError>;
 type HostLockFn<'a> = &'a dyn Fn(&Path) -> Result<HostLock, HostError>;
 
+#[cfg_attr(windows, allow(clippy::result_large_err))]
 fn lock_vault_with(
     vault: &Path,
     lock_file: &Path,
@@ -189,7 +201,7 @@ pub fn record_path(lock_file: &Path) -> PathBuf {
 /// canonical path folded for case and Unicode normalisation.
 fn host_keys(vault: &Path) -> Vec<String> {
     let mut keys = Vec::new();
-    if let Some((dev, ino)) = std::fs::metadata(vault).ok().as_ref().and_then(super::file_id) {
+    if let Some((dev, ino)) = super::path_file_id_followed(vault) {
         keys.push(format!("id-{dev:x}-{ino:x}"));
     }
     let folded = vault.to_string_lossy().nfc().collect::<String>().to_lowercase();
@@ -222,7 +234,19 @@ fn host_lock(vault: &Path) -> Result<HostLock, HostError> {
 #[cfg_attr(any(target_os = "linux", target_os = "android"), allow(dead_code))]
 const HOST_LOCK_DIR: &str = "/var/tmp";
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn host_lock(vault: &Path) -> Result<HostLock, HostError> {
+    use super::windows::{named_mutex, NamedMutexError};
+    take_keys(vault, |key| {
+        match named_mutex(&format!("Global\\livesync-native-vault-v1-{key}")) {
+            Ok(m) => Ok(Held::Mutex(m)),
+            Err(NamedMutexError::Busy) => Err(HostError::Busy),
+            Err(NamedMutexError::Unavailable(e)) => Err(HostError::Unavailable(format!("named mutex: {e}"))),
+        }
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn host_lock(_vault: &Path) -> Result<HostLock, HostError> {
     Err(HostError::Unavailable("not implemented on this platform".into()))
 }

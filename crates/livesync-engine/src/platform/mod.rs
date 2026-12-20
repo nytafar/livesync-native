@@ -10,6 +10,8 @@
 mod lock;
 mod notify_watcher;
 mod vault_lock;
+#[cfg(windows)]
+pub mod windows;
 
 pub use lock::{read_holder, Holder, LockError, LockFile};
 pub use vault_lock::{lock_vault, record_path, VaultLock, VaultLockError};
@@ -128,14 +130,20 @@ pub fn peak_rss_kib() -> Option<u64> {
             Some(max)
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::peak_rss_kib()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         None
     }
 }
 
 /// A file's identity (device, inode) where the platform has one, so two
-/// names can be recognised as the same file. `None` elsewhere.
+/// names can be recognised as the same file. `None` elsewhere, and on
+/// Windows, where metadata carries no identity: use [`path_file_id`] or
+/// [`open_file_id`] there.
 pub fn file_id(md: &std::fs::Metadata) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -146,5 +154,205 @@ pub fn file_id(md: &std::fs::Metadata) -> Option<(u64, u64)> {
     {
         let _ = md;
         None
+    }
+}
+
+/// The identity of what `p` names, not following a final symbolic link:
+/// (device, inode) on Unix, (volume serial number, file index) on Windows.
+pub fn path_file_id(p: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        windows::path_file_id(p)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(p).ok().as_ref().and_then(file_id)
+    }
+}
+
+/// The identity of what `p` names, following symbolic links.
+pub fn path_file_id_followed(p: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        windows::path_file_id_followed(p)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::metadata(p).ok().as_ref().and_then(file_id)
+    }
+}
+
+/// The identity of an open file.
+pub fn open_file_id(f: &std::fs::File) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        windows::file_id_of(f)
+    }
+    #[cfg(not(windows))]
+    {
+        f.metadata().ok().as_ref().and_then(file_id)
+    }
+}
+
+/// Helpers for tests in this workspace: the same situations on every
+/// platform (an unreadable folder, a read-only one, a symbolic link),
+/// made with modes on Unix and with ACLs and reparse points on Windows.
+#[doc(hidden)]
+pub mod testutil {
+    use std::io;
+    use std::path::Path;
+
+    /// Nobody, not even the owner, may read or list `p` (mode 000; Windows:
+    /// a protected DACL that denies the user everything; the owner can
+    /// still change it back).
+    pub fn set_unreadable(p: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let me = super::windows::current_user().unwrap().to_string_sid();
+            super::windows::set_dacl(p, &format!("D:P(D;OICI;FA;;;{me})"), true).unwrap();
+        }
+    }
+
+    /// The owner may read and list `p` but not change what it holds (mode
+    /// 0555; Windows: read and execute only).
+    pub fn set_read_only(p: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let me = super::windows::current_user().unwrap().to_string_sid();
+            // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, for the folder and what it holds.
+            super::windows::set_dacl(p, &format!("D:P(A;OICI;0x1200a9;;;{me})"), true).unwrap();
+        }
+    }
+
+    /// Undo [`set_unreadable`] and [`set_read_only`]: mode 0755 (0644 for a
+    /// file); Windows: full access for the owner, inheritance back on.
+    pub fn set_normal(p: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if p.is_dir() { 0o755 } else { 0o644 };
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
+        }
+        #[cfg(windows)]
+        {
+            let me = super::windows::current_user().unwrap().to_string_sid();
+            let _ = super::windows::set_dacl(p, &format!("D:(A;OICI;FA;;;{me})"), false);
+        }
+    }
+
+    /// Whether the current user can read `p` despite [`set_unreadable`]
+    /// (root on Unix), which makes permission-based checks meaningless.
+    pub fn unreadable_is_ignored(p: &Path) -> bool {
+        set_unreadable(p);
+        std::fs::File::open(p).is_ok()
+    }
+
+    /// A symbolic link to a folder. Windows: a symbolic link where the
+    /// user may make one (Developer Mode, or an administrator, as on CI),
+    /// else a junction, which lsync treats the same way (both are name
+    /// surrogates: `is_symlink()` is true for either).
+    pub fn symlink_dir(target: &Path, link: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_dir(target, link) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    // cmd reads `/` as a switch: the paths with `\` only.
+                    let plain = |p: &Path| p.as_os_str().to_string_lossy().replace('/', "\\");
+                    let st = std::process::Command::new("cmd")
+                        .args(["/C", "mklink", "/J"])
+                        .arg(plain(link))
+                        .arg(plain(target))
+                        .stdout(std::process::Stdio::null())
+                        .status()?;
+                    if st.success() {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("mklink /J failed"))
+                    }
+                }
+            }
+        }
+    }
+
+    /// A symbolic link to a file. Windows needs Developer Mode or an
+    /// administrator for one (there is no junction for a file): the error
+    /// then says so, and the caller skips that case with the reason.
+    pub fn symlink_file(target: &Path, link: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("a file symlink needs Developer Mode or an administrator here: {e}"),
+                )
+            })
+        }
+    }
+
+    /// Make `p` its owner's alone (mode 0600 for a file, 0700 for a
+    /// folder on Unix; Windows: an owner-only DACL), as lsync wants its
+    /// secrets file.
+    pub fn set_private(p: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if p.is_dir() { 0o700 } else { 0o600 };
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(windows)]
+        super::windows::restrict_to_owner(p).unwrap();
+    }
+
+    /// Let everyone read `p` (mode 0644, or 0755 for a folder, on Unix;
+    /// Windows: Everyone may read), as an open secrets file or a shared
+    /// folder would be.
+    pub fn set_world_readable(p: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if p.is_dir() { 0o755 } else { 0o644 };
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let me = super::windows::current_user().unwrap().to_string_sid();
+            let sddl = format!("D:P(A;OICI;FA;;;{me})(A;OICI;FR;;;WD)");
+            super::windows::set_dacl(p, &sddl, true).unwrap();
+        }
+    }
+
+    /// Whether `p` is readable and writable by its owner alone (mode 0600
+    /// or 0700 on Unix; Windows: the DACL grants nobody else read or write,
+    /// SYSTEM and Administrators aside).
+    pub fn is_owner_only(p: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p).unwrap().permissions().mode() & 0o077 == 0
+        }
+        #[cfg(windows)]
+        {
+            let a = super::windows::access_of(p).unwrap();
+            a.owner_is_me && a.others.is_empty()
+        }
     }
 }

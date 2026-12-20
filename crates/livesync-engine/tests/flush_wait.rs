@@ -615,10 +615,21 @@ async fn a_flush_refuses_symlinks_and_answers_for_a_skipped_file() {
     let a = Node::start(&mock, false, |c| c.settle = Duration::from_secs(60)).await;
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("secret.md"), "not the vault's").unwrap();
-    std::os::unix::fs::symlink(outside.path(), a.vault().join("link")).unwrap();
+    livesync_engine::platform::testutil::symlink_dir(outside.path(), &a.vault().join("link")).unwrap();
     std::fs::create_dir_all(a.vault().join("real")).unwrap();
-    std::os::unix::fs::symlink(outside.path().join("secret.md"), a.vault().join("real/file.md")).unwrap();
-    for p in ["link", "link/secret.md", "real/file.md"] {
+    let file_link = livesync_engine::platform::testutil::symlink_file(
+        &outside.path().join("secret.md"),
+        &a.vault().join("real/file.md"),
+    );
+    // Windows without Developer Mode makes no file symlink: that case is skipped (reason printed).
+    let paths: &[&str] = match &file_link {
+        Ok(()) => &["link", "link/secret.md", "real/file.md"],
+        Err(e) => {
+            eprintln!("skipping the file-symlink case: {e}");
+            &["link", "link/secret.md"]
+        }
+    };
+    for p in paths.iter().copied() {
         let e = a.engine.flush(Some(vec![p.into()])).await.unwrap_err();
         assert!(e.to_string().contains("symbolic link"), "{p}: {e}");
     }

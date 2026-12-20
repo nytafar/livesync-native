@@ -43,8 +43,13 @@ pub fn read_state(path: &Path) -> io::Result<Option<DiskState>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let file_id = crate::platform::file_id(&md);
+    // Unix: from the metadata. Windows: from a handle (the file's own,
+    // below, so a regular file is opened once).
+    let mut file_id = crate::platform::file_id(&md);
     if !md.is_file() {
+        if cfg!(windows) {
+            file_id = crate::platform::path_file_id(path);
+        }
         return Ok(Some(DiskState {
             hash: format!("not-a-file:{:?}", md.file_type()),
             size: 0,
@@ -53,6 +58,9 @@ pub fn read_state(path: &Path) -> io::Result<Option<DiskState>> {
         }));
     }
     let mut f = File::open(path)?;
+    if file_id.is_none() {
+        file_id = crate::platform::open_file_id(&f);
+    }
     let mut h = Xxh64::new(0);
     let mut buf = vec![0u8; 256 * 1024];
     let mut size = 0u64;
@@ -484,7 +492,19 @@ fn system_trash(vault: &Path) -> Result<SystemTrash, String> {
     Ok(SystemTrash { files: t, info: None })
 }
 
-#[cfg(any(target_os = "android", not(unix)))]
+/// Windows: the Recycle Bin of the vault's drive (fixed drives only).
+/// `files` names the drive's `$Recycle.Bin`; the move goes through the
+/// shell ([`recycle_judged`]), which keeps the original path for Restore.
+#[cfg(windows)]
+fn system_trash(vault: &Path) -> Result<SystemTrash, String> {
+    let root = crate::platform::windows::recycle_bin_for(vault)?;
+    Ok(SystemTrash {
+        files: root.join("$Recycle.Bin"),
+        info: None,
+    })
+}
+
+#[cfg(any(target_os = "android", not(any(unix, windows))))]
 fn system_trash(_vault: &Path) -> Result<SystemTrash, String> {
     Err("there is no system trash on this platform; use trash = \"vault\"".into())
 }
@@ -562,7 +582,13 @@ fn rename_noreplace(src: &Path, dst: &Path) -> Option<io::Result<()>> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+/// Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`.
+#[cfg(windows)]
+fn rename_noreplace(src: &Path, dst: &Path) -> Option<io::Result<()>> {
+    Some(crate::platform::windows::rename_noreplace(src, dst))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
 fn rename_noreplace(_src: &Path, _dst: &Path) -> Option<io::Result<()>> {
     None
 }
@@ -599,7 +625,12 @@ fn local_timestamp() -> String {
     )
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn local_timestamp() -> String {
+    crate::platform::windows::local_timestamp()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn local_timestamp() -> String {
     String::new()
 }
@@ -756,15 +787,17 @@ fn trash_if_matches_with(
     if found != hash {
         return Ok(RemoveOutcome::Diverged { found });
     }
-    let ours = f.metadata().ok().and_then(|m| crate::platform::file_id(&m));
+    let ours = crate::platform::open_file_id(&f);
     before_move();
+    #[cfg(windows)]
+    if let Trash::System(_) = trash {
+        return recycle_judged(root, &target, hash, f, ours);
+    }
     let to = move_to_trash(root, rel, &target, trash)?;
     // Another file took the name between the check and the move (an
     // editor's atomic save): that one moved. Move it back, or hand its
     // content back so the caller puts it back.
-    let moved = fs::symlink_metadata(&to)
-        .ok()
-        .and_then(|m| crate::platform::file_id(&m));
+    let moved = crate::platform::path_file_id(&to);
     // Inode numbers are not stable everywhere (FUSE): a moved file with the
     // synced content is the one we judged, or the same content saved anew,
     // and either may go.
@@ -787,6 +820,59 @@ fn trash_if_matches_with(
         return Ok(RemoveOutcome::Raced { displaced: content });
     }
     Ok(RemoveOutcome::Trashed { to })
+}
+
+/// Windows' system trash: the file judged (`f`, still open, `ours` its
+/// identity) goes to the Recycle Bin through the shell, which records where
+/// it came from for Restore. The shell takes a path, not a handle, so the
+/// checks around it are these:
+///
+/// - Right before the move, the path must still name the judged file;
+///   another one there (an editor's atomic save) is left alone and
+///   reported as diverged.
+/// - Afterwards the judged file must be in the Recycle Bin (its final path,
+///   read through the handle, is under `$Recycle.Bin`). If an atomic save
+///   landed in the few milliseconds the shell takes, the newer file went to
+///   the Recycle Bin instead, where it is kept, not deleted; that is logged.
+/// - An edit through a handle opened before the move lands in the recycled
+///   file and is handed back, as for the other trashes.
+#[cfg(windows)]
+fn recycle_judged(
+    root: &Path,
+    target: &Path,
+    hash: &str,
+    mut f: File,
+    ours: Option<(u64, u64)>,
+) -> io::Result<RemoveOutcome> {
+    let now = crate::platform::path_file_id(target);
+    if ours.is_some() && now != ours {
+        return match read_state(target)? {
+            Some(s) if s.hash != hash => Ok(RemoveOutcome::Diverged { found: s.hash }),
+            Some(_) => Ok(RemoveOutcome::Diverged {
+                found: "replaced while being moved to the Recycle Bin".into(),
+            }),
+            None => Ok(RemoveOutcome::AlreadyGone),
+        };
+    }
+    crate::platform::windows::recycle(target)?;
+    let to = crate::platform::windows::final_path(&f);
+    let in_bin = to
+        .as_ref()
+        .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains("\\$recycle.bin\\"));
+    if !in_bin {
+        tracing::warn!(
+            "{}: the file sent to the Recycle Bin was not the one checked (it was replaced meanwhile); both are kept, the newer one in the Recycle Bin",
+            target.display()
+        );
+    }
+    let (after, content) = hash_reader(&mut f)?;
+    prune_empty_dirs(root, target);
+    if after != hash {
+        return Ok(RemoveOutcome::Raced { displaced: content });
+    }
+    Ok(RemoveOutcome::Trashed {
+        to: to.unwrap_or_else(|| PathBuf::from("$Recycle.Bin")),
+    })
 }
 
 /// What kind of folder a vault is (spec D11).
@@ -887,6 +973,7 @@ pub fn fat_invalid_chars(rel: &str) -> Vec<char> {
 }
 
 /// errno values (identical on Linux and Android/bionic).
+#[cfg(not(windows))]
 mod errno {
     pub const EPERM: i32 = 1;
     pub const EINVAL: i32 = 22;
@@ -901,12 +988,23 @@ mod errno {
 /// Android FUSE layer answers for forbidden characters, but `EPERM` also means
 /// an ordinary permission problem, so those two count only when the path
 /// contains a character FAT-style storage refuses.
+#[cfg(not(windows))]
 pub fn is_unwritable_name_error(e: &io::Error, rel: &str) -> bool {
     match e.raw_os_error() {
         Some(errno::ENAMETOOLONG | errno::EILSEQ) => true,
         Some(errno::EPERM | errno::EINVAL) => !fat_invalid_chars(rel).is_empty(),
         _ => false,
     }
+}
+
+/// Windows: `ERROR_INVALID_NAME` (123), `ERROR_BAD_PATHNAME` (161) and
+/// `ERROR_FILENAME_EXCED_RANGE` (206) are about the name itself; so is
+/// `ERROR_DIRECTORY` (267, "the directory name is invalid") for a folder
+/// name Win32 cannot hold.
+#[cfg(windows)]
+pub fn is_unwritable_name_error(e: &io::Error, rel: &str) -> bool {
+    let _ = rel;
+    matches!(e.raw_os_error(), Some(123 | 161 | 206 | 267))
 }
 
 /// Whether `rel` exists under `root` with exactly this spelling in every
@@ -1175,6 +1273,10 @@ mod tests {
         assert!(user_trash(&d.path().join(".Trash-3"), uid, dev).is_err());
     }
 
+    /// Unix only: the freedesktop layout (`files/` and `info/` with a
+    /// `.trashinfo`). Windows' system trash is the Recycle Bin, tested in
+    /// `the_recycle_bin_takes_a_file_and_says_where`.
+    #[cfg(unix)]
     #[test]
     fn system_trash_records_where_a_file_came_from() {
         let d = tempfile::tempdir().unwrap();
@@ -1199,6 +1301,49 @@ mod tests {
         assert!(info.starts_with("[Trash Info]\nPath=/"), "{info}");
         assert!(info.contains("a%20b.md\nDeletionDate=20"), "{info}");
         assert!(root.exists(), "the vault root is never removed");
+    }
+
+    /// Windows: a file in sync goes to the Recycle Bin of its drive (where
+    /// Restore puts it back), an edited one stays. The test empties what it
+    /// put in the Recycle Bin again.
+    #[cfg(windows)]
+    #[test]
+    fn the_recycle_bin_takes_a_file_and_says_where() {
+        // Under the target folder: a fixed drive, as the Recycle Bin needs
+        // (the temp folder may be anywhere).
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let d = tempfile::tempdir_in(base).unwrap();
+        let root = d.path().join("vault");
+        let trash = match Trash::for_vault(TrashMode::System, root.parent().unwrap()) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("skipped: no Recycle Bin for the test folder: {e}");
+                return;
+            }
+        };
+        let name = format!("lsync-recycle-test-{:08x}.md", rand::random::<u32>());
+        let s = atomic_write(&root.join(&name), b"synced", 0, &Expect::Absent)
+            .unwrap()
+            .state;
+        let out = trash_if_matches(&root, &name, &s.hash, &trash).unwrap();
+        let RemoveOutcome::Trashed { to } = out else {
+            panic!("{out:?}")
+        };
+        assert!(!root.join(&name).exists());
+        let shown = to.to_string_lossy().to_ascii_lowercase();
+        assert!(shown.contains("\\$recycle.bin\\"), "{shown}");
+        assert_eq!(fs::read(&to).unwrap(), b"synced");
+        // Empty it again: the $R file and its $I record.
+        let rname = to.file_name().unwrap().to_string_lossy().into_owned();
+        fs::remove_file(&to).unwrap();
+        let _ = fs::remove_file(to.with_file_name(rname.replacen("$R", "$I", 1)));
+        // An edited file is not touched.
+        atomic_write(&root.join("e.md"), b"edited", 0, &Expect::Absent).unwrap();
+        let out = trash_if_matches(&root, "e.md", &hash_bytes(b"synced"), &trash).unwrap();
+        assert!(matches!(out, RemoveOutcome::Diverged { .. }), "{out:?}");
+        assert_eq!(fs::read(root.join("e.md")).unwrap(), b"edited");
     }
 
     #[test]
@@ -1247,6 +1392,7 @@ mod tests {
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1, "temp file removed");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn unwritable_name_errors() {
         let e = |n| io::Error::from_raw_os_error(n);
@@ -1260,6 +1406,25 @@ mod tests {
         assert!(!is_unwritable_name_error(&e(20), "a:b.md"), "ENOTDIR");
         assert_eq!(fat_invalid_chars("a\"b\"*<>?|:\\c\u{1}.md").len(), 9);
         assert!(fat_invalid_chars("Notes/æøå [x] (y) #z.md").is_empty());
+    }
+
+    /// Windows answers a name Win32 cannot hold with its own error codes;
+    /// a permission problem or a missing folder is retried, not skipped.
+    #[cfg(windows)]
+    #[test]
+    fn unwritable_name_errors() {
+        let e = |n| io::Error::from_raw_os_error(n);
+        assert!(is_unwritable_name_error(&e(123), "a/b:c.md"), "ERROR_INVALID_NAME");
+        assert!(
+            is_unwritable_name_error(&e(206), "plain.md"),
+            "ERROR_FILENAME_EXCED_RANGE"
+        );
+        assert!(!is_unwritable_name_error(&e(5), "a:b.md"), "ERROR_ACCESS_DENIED");
+        assert!(!is_unwritable_name_error(&e(3), "a:b.md"), "ERROR_PATH_NOT_FOUND");
+        // A real attempt: '?' and '*' are refused by Win32 itself.
+        let d = tempfile::tempdir().unwrap();
+        let err = fs::write(d.path().join("what?.md"), b"x").unwrap_err();
+        assert!(is_unwritable_name_error(&err, "what?.md"), "{err:?}");
     }
 
     #[test]

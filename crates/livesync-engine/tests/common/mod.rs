@@ -1116,3 +1116,16 @@ macro_rules! require_case_sensitive {
         }
     };
 }
+
+/// The variables a Windows process needs whatever else is cleared
+/// (`SystemRoot` for its network stack, the temp folder); none on Unix.
+/// Never `APPDATA` or `LOCALAPPDATA`: tests never reach the real profile.
+pub fn os_env() -> Vec<(String, String)> {
+    if !cfg!(windows) {
+        return vec![];
+    }
+    ["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+        .collect()
+}

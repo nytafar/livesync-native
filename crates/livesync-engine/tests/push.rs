@@ -1094,7 +1094,6 @@ fn set_mtime(env: &Env, rel: &str, secs: u64) {
 /// H4 (T7): an unreadable folder is not read as "these files were deleted".
 #[tokio::test]
 async fn an_unreadable_folder_is_not_read_as_deleted() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new().await;
     for i in 0..10 {
         env.write(&format!("sub/f{i}.md"), format!("{i}").as_bytes());
@@ -1104,10 +1103,10 @@ async fn an_unreadable_folder_is_not_read_as_deleted() {
     }
     env.engine().sync_once().await.unwrap();
     let sub = env.vault().join("sub");
-    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+    livesync_engine::platform::testutil::set_unreadable(&sub);
     let rep = env.engine().sync_once().await;
     let st = env.engine().status().unwrap();
-    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    livesync_engine::platform::testutil::set_normal(&sub);
     let rep = rep.unwrap();
     let deleted = (0..10).filter(|i| env.deleted(&format!("sub/f{i}.md"))).count();
     assert_eq!(
@@ -1132,7 +1131,6 @@ async fn an_unreadable_folder_is_not_read_as_deleted() {
 /// counted nor the stop; once readable, they stop again.
 #[tokio::test]
 async fn an_unreadable_folder_does_not_end_a_stopped_burst() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new().await;
     for i in 0..30 {
         env.write(&format!("sub/f{i:02}.md"), format!("{i}").as_bytes());
@@ -1153,10 +1151,10 @@ async fn an_unreadable_folder_does_not_end_a_stopped_burst() {
     assert_eq!(rep.push.safety_stops, 1, "{:?}", rep.push);
     assert!(env.meta("safety_stop").unwrap().contains("33 of 60"));
     let sub = env.vault().join("sub");
-    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+    livesync_engine::platform::testutil::set_unreadable(&sub);
     let rep = env.engine().sync_once().await;
     let kept = (env.meta("delete_burst_sent"), env.meta("safety_stop"));
-    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    livesync_engine::platform::testutil::set_normal(&sub);
     assert_eq!(rep.unwrap().push.deleted, 0);
     assert!(kept.0.is_some(), "the burst was forgotten");
     assert!(kept.1.is_some(), "the stop was cleared");
@@ -1171,16 +1169,14 @@ struct Unreadable(PathBuf);
 
 impl Unreadable {
     fn new(dir: PathBuf) -> Unreadable {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        livesync_engine::platform::testutil::set_unreadable(&dir);
         Unreadable(dir)
     }
 }
 
 impl Drop for Unreadable {
     fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        livesync_engine::platform::testutil::set_normal(&self.0);
     }
 }
 
@@ -1627,21 +1623,19 @@ async fn a_failed_access_check_never_deletes() {
 /// FAT rules) apply, never permissive ones.
 #[tokio::test]
 async fn a_failed_probe_falls_back_to_recorded_or_fat_rules() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new().await;
     let probed = env.engine_with(|c| c.case_insensitive = Some(true)).fs_rules().clone();
     assert!(probed.case_insensitive);
-    let ro = |mode| std::fs::set_permissions(env.vault(), std::fs::Permissions::from_mode(mode)).unwrap();
-    ro(0o555);
+    livesync_engine::platform::testutil::set_read_only(&env.vault());
     let again = env.engine().fs_rules().clone();
-    ro(0o755);
+    livesync_engine::platform::testutil::set_normal(&env.vault());
     assert_eq!(again, probed, "the recorded rules were not used");
     // No record yet: FAT rules.
     let env = Env::new().await;
     std::fs::create_dir_all(env.vault()).unwrap();
-    std::fs::set_permissions(env.vault(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    livesync_engine::platform::testutil::set_read_only(&env.vault());
     let rules = env.engine().fs_rules().clone();
-    std::fs::set_permissions(env.vault(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    livesync_engine::platform::testutil::set_normal(&env.vault());
     assert_eq!(rules, livesync_engine::fsrules::FsRules::fat());
 }
 
@@ -1743,16 +1737,15 @@ async fn a_safety_stop_survives_partial_passes() {
 /// looked at, so a stale copy read later is still judged by its rule.
 #[tokio::test]
 async fn reconciliation_stays_pending_until_every_file_was_looked_at() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new().await;
     env.mock.put_text("gone.md", &["old note"]);
     env.mock.soft_delete("gone.md");
     env.write("gone.md", b"old note");
     set_mtime(&env, "gone.md", 1_700_000_000);
     let f = env.vault().join("gone.md");
-    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+    livesync_engine::platform::testutil::set_unreadable(&f);
     let rep = env.engine().sync_once().await;
-    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+    livesync_engine::platform::testutil::set_normal(&f);
     rep.unwrap();
     assert!(env.meta("reconcile_pending").is_some());
     let rep = env.engine().sync_once().await.unwrap();
@@ -2686,16 +2679,21 @@ async fn held_deletions_survive_a_restart_while_they_cannot_be_checked() {
 #[tokio::test]
 async fn a_one_shot_sync_does_not_end_an_open_burst() {
     let env = Env::new().await;
+    // A hold far longer than the test: "right after" below must not pass
+    // for quiet on a slow or busy machine (writing 25 files and a pass took
+    // over the default 500 ms on Windows under the full test run). The
+    // quiet period is then made to have passed explicitly.
+    let engine = || env.engine_with(|c| c.delete_hold = Duration::from_secs(30));
     for i in 0..55 {
         env.write(&format!("f{i:02}.md"), format!("note {i}").as_bytes());
     }
-    env.engine().sync_once().await.unwrap();
+    engine().sync_once().await.unwrap();
     let sent: Vec<String> = (0..45).map(|i| format!("sent{i:02}.md")).collect();
     seed_burst(&env, &sent, now_ms());
     for i in 0..4 {
         std::fs::remove_file(env.vault().join(format!("f{i:02}.md"))).unwrap();
     }
-    let rep = env.engine().sync_once().await.unwrap();
+    let rep = engine().sync_once().await.unwrap();
     assert_eq!(rep.push.deleted, 4, "{:?}", rep.push);
     assert_eq!(rep.push.safety_stops, 0);
     let burst: Vec<String> = serde_json::from_str(&env.meta("delete_burst_sent").expect("the burst ended")).unwrap();
@@ -2704,7 +2702,7 @@ async fn a_one_shot_sync_does_not_end_an_open_burst() {
     for i in 4..29 {
         std::fs::remove_file(env.vault().join(format!("f{i:02}.md"))).unwrap();
     }
-    let rep = env.engine().sync_once().await.unwrap();
+    let rep = engine().sync_once().await.unwrap();
     assert_eq!(rep.push.deleted, 0, "{:?}", rep.push);
     assert_eq!(rep.push.safety_stops, 1);
     let stop = env.meta("safety_stop").unwrap();
@@ -2713,7 +2711,7 @@ async fn a_one_shot_sync_does_not_end_an_open_burst() {
     for i in 4..29 {
         env.write(&format!("f{i:02}.md"), format!("note {i}").as_bytes());
     }
-    let rep = env.engine().sync_once().await.unwrap();
+    let rep = engine().sync_once().await.unwrap();
     assert_eq!(rep.push.deleted, 0);
     assert!(env.meta("safety_stop").is_none());
     assert!(env.meta("delete_burst_sent").is_some());
@@ -2722,7 +2720,7 @@ async fn a_one_shot_sync_does_not_end_an_open_burst() {
         .unwrap()
         .set_meta("delete_burst_at", "1")
         .unwrap();
-    env.engine().sync_once().await.unwrap();
+    engine().sync_once().await.unwrap();
     assert!(env.meta("delete_burst_sent").is_none());
     assert!(env.meta("delete_burst_at").is_none());
 }
