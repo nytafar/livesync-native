@@ -8,14 +8,19 @@
 #[path = "../../livesync-engine/tests/common/mod.rs"]
 mod common;
 
-use common::{Mock, DB};
+use common::{os_env, Mock, DB};
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+fn wait_until(what: &str, f: impl FnMut() -> bool) {
+    wait_or(what, String::new, f)
+}
+
+/// [`wait_until`], with `log` in the message when it times out.
+fn wait_or(what: &str, log: impl FnOnce() -> String, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(30);
     while Instant::now() < end {
         if f() {
@@ -23,7 +28,7 @@ fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("timed out waiting for {what}");
+    panic!("timed out waiting for {what}\n{}", log());
 }
 
 struct Machine {
@@ -45,14 +50,13 @@ impl Machine {
             format!(
                 "[account.dev]\nurl = \"{}\"\nusername = \"u\"\n\n[vault.notes]\naccount = \"dev\"\ndatabase = \"{DB}\"\nfolder = \"{}\"\n",
                 mock.url,
-                root.join("vaults/notes").display()
+                root.join("vaults/notes").display().to_string().replace('\\', "/")
             ),
         )
         .unwrap();
         let secrets = root.join("config/lsync/secrets.toml");
         std::fs::write(&secrets, "\"dev\" = \"pw\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).unwrap();
+        livesync_engine::platform::testutil::set_private(&secrets);
         Machine {
             _dir: dir,
             root,
@@ -67,6 +71,7 @@ impl Machine {
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lsync"));
         c.env_clear()
+            .envs(os_env())
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_STATE_HOME", self.root.join("state"))
@@ -133,9 +138,22 @@ impl Served {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
+    /// SIGTERM (Windows: its stop event).
     fn stop(mut self) {
+        #[cfg(unix)]
         // SAFETY: kill has no memory preconditions.
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        unsafe {
+            libc::kill(self.child.id() as i32, libc::SIGTERM)
+        };
+        #[cfg(windows)]
+        {
+            use livesync_engine::platform::windows::{set_event, stop_event_name};
+            let name = stop_event_name(self.child.id());
+            let end = Instant::now() + Duration::from_secs(30);
+            while !set_event(&name).unwrap() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let end = Instant::now() + Duration::from_secs(30);
         while Instant::now() < end {
             if self.child.try_wait().unwrap().is_some() {
@@ -277,17 +295,35 @@ fn the_status_line_follows_the_service_and_conflicts_are_notified_once() {
     let mut a = Machine::new(&mock);
     // The fake notifier: a script that appends what it is asked to show.
     let told = a.root.join("told.txt");
-    let script = a.root.join("notify.sh");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$LSYNC_NOTIFY_KIND\" \"$LSYNC_NOTIFY_VAULT\" \"$2\" \"$3\" >> '{}'\n",
-            told.display()
-        ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    let script = {
+        let script = a.root.join("notify.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$LSYNC_NOTIFY_KIND\" \"$LSYNC_NOTIFY_VAULT\" \"$2\" \"$3\" >> '{}'\n",
+                told.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    };
+    // Windows: a batch file, as a user would write one.
+    #[cfg(windows)]
+    let script = {
+        let script = a.root.join("notify.cmd");
+        std::fs::write(
+            &script,
+            format!(
+                "@echo off\r\n>> \"{}\" echo %LSYNC_NOTIFY_KIND%^|%LSYNC_NOTIFY_VAULT%^|%~2^|%~3\r\n",
+                told.display()
+            ),
+        )
+        .unwrap();
+        script
+    };
     a.env
         .push(("LSYNC_NOTIFY_COMMAND".into(), script.display().to_string()));
 
@@ -331,12 +367,17 @@ fn the_status_line_follows_the_service_and_conflicts_are_notified_once() {
     // A conflict: told once, and shown.
     let rev = mock.put_text("c.md", &["base"]);
     wait_until("c.md pulled", || a.file("c.md").exists());
-    // Two edits of the same revision: two branches.
+    // Two edits of the same revision: two branches. The branch loses (the
+    // lowest hash), so the edit below goes on top of "edited" whether the
+    // service pulled "edited" before the branch came or both at once; with a
+    // random hash, half the time it went on top of the branch while this
+    // machine still held "edited" as a live leaf, which it rightly keeps.
     let doc = mock.doc("c.md").unwrap();
     mock.put_text("c.md", &["edited"]);
-    mock.put_branch(
+    mock.put_branch_with(
         serde_json::json!({"_id": "c.md", "path": "c.md", "type": "plain", "children": doc["children"], "ctime": 1, "mtime": 2, "size": 4, "eden": {}}),
         &rev,
+        "00000000000000000000000000000000",
     );
     let c = next_class("conflict");
     assert_eq!(c["text"], "1 conflict");
@@ -345,13 +386,24 @@ fn the_status_line_follows_the_service_and_conflicts_are_notified_once() {
     });
     // More changes to the same file in conflict: no second notice.
     mock.put_text("c.md", &["edited again"]);
-    wait_until("the second edit", || {
-        std::fs::read_to_string(a.file("c.md")).is_ok_and(|t| t == "edited again")
-    });
+    wait_or(
+        "the second edit",
+        || served.log(),
+        || std::fs::read_to_string(a.file("c.md")).is_ok_and(|t| t == "edited again"),
+    );
     std::thread::sleep(Duration::from_secs(2));
     // One notice (its body has two lines).
     let all = std::fs::read_to_string(&told).unwrap();
     let notices: Vec<&str> = all.lines().filter(|l| l.contains('|')).collect();
+    // A batch file gets the body's two lines as one (Windows).
+    let notices: Vec<&str> = if cfg!(windows) {
+        notices
+            .iter()
+            .map(|l| l.find("|c.md ").map_or(*l, |i| &l[..i + 5]))
+            .collect()
+    } else {
+        notices
+    };
     assert_eq!(
         notices,
         ["conflict|notes|lsync: a conflict in notes|c.md"],

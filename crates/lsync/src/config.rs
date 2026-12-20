@@ -625,8 +625,15 @@ mod tests {
         }
     }
 
+    /// Write a config; its `/srv/...` folders made absolute for this
+    /// platform (Windows wants a drive: `C:/srv/...`).
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = if cfg!(windows) {
+            text.replace("\"/srv/", "\"C:/srv/")
+        } else {
+            text.to_string()
+        };
         std::fs::write(path, text).unwrap();
     }
 

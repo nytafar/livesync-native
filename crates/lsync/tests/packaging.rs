@@ -4,6 +4,11 @@
 //! Homebrew templates or fails. Runs `sh`, `tar` and `curl` (for `file://`),
 //! and `sha256sum` or `shasum`, as on the CI runners.
 
+// The shell installer and the package templates are for Linux and macOS;
+// Windows installs from the release's .zip (README), which has no installer
+// script to test.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

@@ -80,6 +80,7 @@ impl Machine {
     fn run_env(&self, args: &[&str], stdin: Option<&str>, env: &[(&str, &str)]) -> Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lsync"));
         c.env_clear()
+            .envs(os_env())
             .envs(env.iter().copied())
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
@@ -157,10 +158,10 @@ fn a_plugin_data_json_becomes_an_account_and_a_disabled_vault() {
     // The password: in the secret store, never in lsync.toml.
     assert!(!m.config().contains("synthetic-password-1"));
     assert!(m.secrets().contains("synthetic-password-1"), "{}", m.secrets());
-    let mode = std::fs::metadata(m.root.join("config/lsync/secrets.toml"))
-        .unwrap()
-        .permissions();
-    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+    assert!(
+        livesync_engine::platform::testutil::is_owner_only(&m.root.join("config/lsync/secrets.toml")),
+        "secrets.toml is this user's alone"
+    );
     // The vault reads as any other.
     let ls = m.ok(&["vault", "ls", "--json"], None);
     assert!(ls.contains("my-notes"), "{ls}");
@@ -586,4 +587,17 @@ fn every_unsupported_setting_is_listed_and_markdown_merge_is_noted() {
     let m = Machine::new();
     let out = m.ok(&["import", s(&m.plugin_file("vault", &d))], None);
     assert!(out.contains("disableMarkdownAutoMerge"), "{out}");
+}
+
+/// The variables a Windows process needs whatever else is cleared
+/// (`SystemRoot` for its network stack, the temp folder); none on Unix.
+/// Never `APPDATA` or `LOCALAPPDATA`: tests never reach the real profile.
+fn os_env() -> Vec<(String, String)> {
+    if !cfg!(windows) {
+        return vec![];
+    }
+    ["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+        .collect()
 }

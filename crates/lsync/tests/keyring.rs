@@ -10,7 +10,7 @@
 #[path = "../../livesync-engine/tests/common/mod.rs"]
 mod common;
 
-use common::{Mock, DB};
+use common::{os_env, Mock, DB};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -63,6 +63,7 @@ impl Session {
         };
         let child = Command::new(bus)
             .env_clear()
+            .envs(os_env())
             .env("HOME", root.join("home"))
             .env("XDG_RUNTIME_DIR", root.join("run"))
             .env("XDG_DATA_HOME", root.join("data"))
@@ -99,6 +100,7 @@ impl Session {
     /// Only this session's folders and bus.
     fn env<'a>(&self, c: &'a mut Command) -> &'a mut Command {
         c.env_clear()
+            .envs(os_env())
             .env("HOME", self.root.join("home"))
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
             .env("XDG_DATA_HOME", self.root.join("data"))
@@ -279,6 +281,7 @@ fn without_a_session_bus_the_keyring_is_refused_and_nothing_is_written() {
     std::fs::create_dir_all(root.join("run")).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_lsync"));
     c.env_clear()
+        .envs(os_env())
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_STATE_HOME", root.join("state"))

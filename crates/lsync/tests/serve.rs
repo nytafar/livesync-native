@@ -6,7 +6,7 @@
 #[path = "../../livesync-engine/tests/common/mod.rs"]
 mod common;
 
-use common::{Mock, DB};
+use common::{os_env, Mock, DB};
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -52,14 +52,13 @@ impl Machine {
             format!(
                 "[account.dev]\nurl = \"{}\"\nusername = \"u\"\n\n[vault.notes]\naccount = \"dev\"\ndatabase = \"{DB}\"\nfolder = \"{}\"\n",
                 mock.url,
-                m.folder("notes").display()
+                m.folder("notes").display().to_string().replace('\\', "/")
             ),
         )
         .unwrap();
         let secrets = m.root.join("config/lsync/secrets.toml");
         std::fs::write(&secrets, "\"dev\" = \"pw\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).unwrap();
+        livesync_engine::platform::testutil::set_private(&secrets);
         m
     }
 
@@ -67,13 +66,15 @@ impl Machine {
         self.root.join("vaults").join(rel)
     }
 
+    /// The control socket (Windows: the pipe) of the service of `run/`.
     fn socket(&self) -> PathBuf {
-        self.root.join("run/control.sock")
+        livesync_host::control::socket_path(&self.root.join("run"))
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lsync"));
         c.env_clear()
+            .envs(os_env())
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_STATE_HOME", self.root.join("state"))
@@ -155,10 +156,23 @@ impl Service {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// SIGTERM, and the exit code.
+    /// SIGTERM (Windows: its stop event), and the exit code.
     fn stop(mut self) -> Option<i32> {
+        #[cfg(unix)]
         // SAFETY: kill has no memory preconditions.
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        unsafe {
+            libc::kill(self.child.id() as i32, libc::SIGTERM)
+        };
+        #[cfg(windows)]
+        {
+            use livesync_engine::platform::windows::{set_event, stop_event_name};
+            let name = stop_event_name(self.child.id());
+            // The event exists once the service is past its start.
+            let end = Instant::now() + Duration::from_secs(30);
+            while !set_event(&name).unwrap() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let end = Instant::now() + Duration::from_secs(30);
         while Instant::now() < end {
             if let Some(s) = self.child.try_wait().unwrap() {
@@ -234,11 +248,10 @@ fn commands_for_a_served_vault_run_in_the_service_with_the_same_output() {
     wait_until("the vault running in the service", || {
         m.served_state("notes").as_deref() == Some("running")
     });
-    let dir_mode = {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(m.root.join("run")).unwrap().permissions().mode() & 0o777
-    };
-    assert_eq!(dir_mode, 0o700);
+    assert!(
+        livesync_engine::platform::testutil::is_owner_only(&m.root.join("run")),
+        "the runtime folder is this user's alone"
+    );
     // A second service on the same runtime folder is refused.
     let e = m.fails(&["serve"]);
     assert!(e.contains("already running"), "{e}");
@@ -411,7 +424,7 @@ fn a_daemon_from_flags_serves_its_vault_and_the_bench_command_line_works() {
         format!(
             "url = \"{}\"\ndatabase = \"{DB}\"\nusername = \"u\"\npassword = \"pw\"\nvault = \"{}\"\n",
             mock.url,
-            p.folder("bench").display()
+            p.folder("bench").display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();
@@ -444,6 +457,7 @@ fn serve_needs_an_lsync_toml() {
     assert!(!m.socket().exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_socket_this_user_cannot_reach_means_running_here() {
     use std::os::unix::fs::PermissionsExt;
@@ -459,6 +473,36 @@ fn a_socket_this_user_cannot_reach_means_running_here() {
     let status = m.run(&["--vault", "notes", "status"]);
     let pause = m.run(&["pause"]);
     std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(synced.status.success(), "{}", err(&synced));
+    assert!(m.folder("notes/Notes/a.md").exists());
+    assert!(status.status.success(), "{}", err(&status));
+    assert!(err(&pause).contains("no lsync service is running"), "{}", err(&pause));
+}
+
+/// Windows: a pipe by the service's name that this user may not open (as
+/// another user's would be) is no service either: the command runs here.
+#[cfg(windows)]
+#[test]
+fn a_pipe_this_user_cannot_open_means_running_here() {
+    use livesync_engine::platform::windows::{current_user, SecurityDescriptor};
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    mock.put_text("Notes/a.md", &["note a"]);
+    let m = Machine::with_vault(&mock);
+    let me = current_user().unwrap().to_string_sid();
+    let sd = SecurityDescriptor::from_sddl(&format!("D:P(D;;FA;;;{me})")).unwrap();
+    let mut attrs = sd.attributes();
+    let _g = rt.enter();
+    // SAFETY: the attributes point at `sd`, alive for the call.
+    let _closed = unsafe {
+        tokio::net::windows::named_pipe::ServerOptions::new()
+            .create_with_security_attributes_raw(m.socket(), (&mut attrs as *mut _) as *mut std::ffi::c_void)
+    }
+    .unwrap();
+    let synced = m.run(&["--vault", "notes", "sync"]);
+    let status = m.run(&["--vault", "notes", "status"]);
+    let pause = m.run(&["pause"]);
     let err = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
     assert!(synced.status.success(), "{}", err(&synced));
     assert!(m.folder("notes/Notes/a.md").exists());
@@ -507,7 +551,7 @@ fn reload_succeeds_once_the_new_config_is_applied() {
         format!(
             "{good}\n[account.nopw]\nurl = \"{}\"\nusername = \"v\"\n\n[vault.other]\naccount = \"nopw\"\ndatabase = \"other\"\nfolder = \"{}\"\n",
             mock.url,
-            m.folder("other").display()
+            m.folder("other").display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();
@@ -814,24 +858,16 @@ fn allow_deletes_confirms_the_stop_that_was_read_here_or_in_the_service() {
 /// #11 review, finding 6: a service older than this lsync, without the
 /// method a command needs, does not stop the command for a vault it does
 /// not run: that runs here. For a vault it runs, the command says why not.
-#[test]
-fn an_older_service_without_a_method_still_lets_other_vaults_run_here() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
-    let rt = runtime();
-    let mock = rt.block_on(Mock::start());
-    mock.put_text("Notes/a.md", &["note a"]);
-    let m = Machine::with_vault(&mock);
-    m.ok(&["--vault", "notes", "sync"]);
-    let run = m.root.join("run");
-    std::fs::create_dir_all(&run).unwrap();
-    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let listener = UnixListener::bind(m.socket()).unwrap();
-    // The vaults it runs: none, then `notes`.
-    let serves = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let folder = m.folder("notes").display().to_string();
+/// A fake service on the control socket (Windows: the pipe) at `path`:
+/// each request line is answered with `answer(request)`.
+fn fake_service(path: &Path, answer: impl Fn(&Value) -> Value + Send + Sync + 'static) {
+    #[cfg(unix)]
     {
-        let serves = serves.clone();
+        use std::os::unix::fs::PermissionsExt;
+        let run = path.parent().unwrap();
+        std::fs::create_dir_all(run).unwrap();
+        std::fs::set_permissions(run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { return };
@@ -839,28 +875,81 @@ fn an_older_service_without_a_method_still_lets_other_vaults_run_here() {
                 for line in BufReader::new(conn).lines() {
                     let Ok(line) = line else { break };
                     let req: Value = serde_json::from_str(&line).unwrap();
-                    let result = match req["method"].as_str().unwrap() {
-                        "hello" => serde_json::json!({
-                            "protocol": livesync_host::protocol::PROTOCOL,
-                            "version": "0.0.1-old",
-                            "pid": 1,
-                            "methods": ["hello", "status", "sync", "pull", "fetch", "connect"],
-                            "config": "",
-                        }),
-                        "status" if serves.load(std::sync::atomic::Ordering::SeqCst) => serde_json::json!({
-                            "vaults": [{"name": "notes", "state": "running", "enabled": true,
-                                        "settings": {"folder": folder}}]
-                        }),
-                        "status" => serde_json::json!({"vaults": []}),
-                        _ => Value::Null,
-                    };
-                    let resp = serde_json::json!({"v": 1, "id": req["id"], "result": result});
                     use std::io::Write;
-                    if writeln!(out, "{resp}").is_err() {
+                    if writeln!(out, "{}", answer(&req)).is_err() {
                         break;
                     }
                 }
             }
+        });
+    }
+    #[cfg(windows)]
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let name = path.to_path_buf();
+        let answer = std::sync::Arc::new(answer);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let mut server = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
+                ready_tx.send(()).unwrap();
+                loop {
+                    if server.connect().await.is_err() {
+                        return;
+                    }
+                    let conn = std::mem::replace(&mut server, ServerOptions::new().create(&name).unwrap());
+                    let answer = answer.clone();
+                    tokio::spawn(async move {
+                        let (r, mut w) = tokio::io::split(conn);
+                        let mut lines = tokio::io::BufReader::new(r).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let req: Value = serde_json::from_str(&line).unwrap();
+                            if w.write_all(format!("{}\n", answer(&req)).as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        ready_rx.recv().unwrap();
+    }
+}
+
+#[test]
+fn an_older_service_without_a_method_still_lets_other_vaults_run_here() {
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    mock.put_text("Notes/a.md", &["note a"]);
+    let m = Machine::with_vault(&mock);
+    m.ok(&["--vault", "notes", "sync"]);
+    // The vaults it runs: none, then `notes`.
+    let serves = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let folder = m.folder("notes").display().to_string();
+    {
+        let serves = serves.clone();
+        fake_service(&m.socket(), move |req| {
+            let result = match req["method"].as_str().unwrap() {
+                "hello" => serde_json::json!({
+                    "protocol": livesync_host::protocol::PROTOCOL,
+                    "version": "0.0.1-old",
+                    "pid": 1,
+                    "methods": ["hello", "status", "sync", "pull", "fetch", "connect"],
+                    "config": "",
+                }),
+                "status" if serves.load(std::sync::atomic::Ordering::SeqCst) => serde_json::json!({
+                    "vaults": [{"name": "notes", "state": "running", "enabled": true,
+                                "settings": {"folder": folder}}]
+                }),
+                "status" => serde_json::json!({"vaults": []}),
+                _ => Value::Null,
+            };
+            serde_json::json!({"v": 1, "id": req["id"], "result": result})
         });
     }
     let out = m.run(&["--vault", "notes", "allow-deletes", "--stop", "1 a stop"]);
@@ -875,6 +964,24 @@ fn an_older_service_without_a_method_still_lets_other_vaults_run_here() {
     );
 }
 
+/// Windows has no system service: `--system` is refused, saying so.
+#[cfg(windows)]
+#[test]
+fn there_is_no_system_service_on_windows() {
+    let m = Machine::new();
+    for args in [
+        &["--system", "vault", "ls"][..],
+        &["--system", "serve"],
+        &["--system", "service", "install"],
+    ] {
+        let e = m.fails(args);
+        assert!(e.contains("not supported on Windows"), "{args:?}: {e}");
+    }
+}
+
+// The system service (systemd's folders, a root-owned config) is Unix only;
+// its Windows twin is the refusal above.
+#[cfg(unix)]
 #[test]
 fn the_system_service_has_its_own_config_state_and_socket() {
     let rt = runtime();
@@ -963,11 +1070,16 @@ fn the_system_service_has_its_own_config_state_and_socket() {
 
 /// The messages a `Type=notify` unit's manager gets, from a fake
 /// `NOTIFY_SOCKET` (a datagram socket in the machine's temp folder).
+/// systemd's notification protocol and SIGHUP are Unix only; on Windows
+/// `lsync reload` does what SIGHUP does (tested in
+/// `reload_succeeds_once_the_new_config_is_applied`).
+#[cfg(unix)]
 struct FakeManager {
     sock: std::os::unix::net::UnixDatagram,
     path: PathBuf,
 }
 
+#[cfg(unix)]
 impl FakeManager {
     fn new(m: &Machine) -> FakeManager {
         let path = m.root.join("notify");
@@ -995,6 +1107,7 @@ impl FakeManager {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn serve_tells_a_notify_unit_ready_reloading_watchdog_and_stopping() {
     let rt = runtime();

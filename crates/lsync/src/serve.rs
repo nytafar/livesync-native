@@ -4,6 +4,14 @@
 //!
 //! Signals: SIGHUP rereads the config (as the `reload` method does),
 //! SIGUSR1 is "sync now" for every vault, SIGTERM and SIGINT stop.
+//!
+//! Windows has no such signals: `lsync reload` and `lsync sync-now` do
+//! what SIGHUP and SIGUSR1 do, through the control pipe, and Ctrl+C,
+//! Ctrl+Break (which the logon task's supervisor sends to stop it), a
+//! closed console, sign-out and shutdown stop it as SIGTERM does. So does
+//! the named event `Local\lsync-stop-<pid>`, which any process of the same
+//! user can set without sharing its console (`kill -TERM <pid>`'s twin; the
+//! logon task's supervisor stops it so).
 
 use crate::config::Setup;
 use crate::sdnotify::{self, Notifier};
@@ -14,6 +22,7 @@ use livesync_host::service::{ConfigSource, FixedSource, Planned, Service, Source
 use livesync_host::{Host, RunConfig};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tracing::{info, warn};
 
@@ -25,15 +34,17 @@ pub struct ServeOpts {
     /// the group)
     #[arg(long, value_name = "GROUP")]
     pub socket_group: Option<String>,
-    /// Desktop notifications (notify-send on Linux, osascript on macOS) for
+    /// Desktop notifications (notify-send on Linux, osascript on macOS, a
+    /// toast on Windows) for
     /// a safety stop, the upstream stop, a remote lock, new conflicts and a
     /// vault that keeps failing: once each time one starts, never again
     /// while it holds
     #[arg(long, env = "LSYNC_NOTIFY")]
     pub notify: bool,
-    /// Notify through this program instead, run as PROGRAM TITLE BODY with
-    /// LSYNC_NOTIFY_KIND, LSYNC_NOTIFY_VAULT and LSYNC_NOTIFY_URGENCY set
-    /// (implies --notify)
+    /// Notify through this program instead, run as PROGRAM -- TITLE BODY
+    /// with LSYNC_NOTIFY_KIND, LSYNC_NOTIFY_VAULT, LSYNC_NOTIFY_URGENCY,
+    /// LSYNC_NOTIFY_TITLE and LSYNC_NOTIFY_BODY set (implies --notify; a
+    /// Windows .cmd/.bat gets line breaks in TITLE and BODY as spaces)
     #[arg(long, env = "LSYNC_NOTIFY_COMMAND", value_name = "PROGRAM")]
     pub notify_command: Option<std::path::PathBuf>,
 }
@@ -57,6 +68,7 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+#[cfg(unix)]
 async fn recv(s: &mut Option<Signal>) {
     match s {
         Some(s) => {
@@ -82,7 +94,56 @@ fn status_line(svc: &Service) -> String {
     }
 }
 
+/// Windows: run until Ctrl+C, Ctrl+Break, the console closes, or the user
+/// signs out or the system shuts down (see the module docs).
+#[cfg(windows)]
+async fn signals(_svc: &Arc<Service>, _notify: &Option<Arc<Notifier>>) {
+    use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown};
+    // Each listener in its own future; one that cannot be set up waits forever.
+    macro_rules! on {
+        ($make:expr) => {
+            async {
+                match $make {
+                    Ok(mut s) => {
+                        s.recv().await;
+                    }
+                    Err(_) => std::future::pending::<()>().await,
+                }
+            }
+        };
+    }
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let name = livesync_engine::platform::windows::stop_event_name(std::process::id());
+    match livesync_engine::platform::windows::NamedEvent::create(&name) {
+        // A thread of its own (not the runtime's blocking pool, which a
+        // shutdown would wait for): it waits as long as the process runs.
+        Ok(ev) => {
+            std::thread::spawn(move || {
+                if ev.wait(None) {
+                    let _ = stop_tx.send(());
+                }
+            });
+        }
+        Err(e) => warn!("no stop event {name}: {e}"),
+    }
+    let stop_event = async {
+        if stop_rx.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let why = tokio::select! {
+        _ = stop_event => "a stop request",
+        _ = tokio::signal::ctrl_c() => "Ctrl+C",
+        _ = on!(ctrl_break()) => "Ctrl+Break",
+        _ = on!(ctrl_close()) => "the console closed",
+        _ = on!(ctrl_logoff()) => "sign-out",
+        _ = on!(ctrl_shutdown()) => "shutdown",
+    };
+    info!("{why}: shutting down");
+}
+
 /// Run until SIGTERM or SIGINT, reloading on SIGHUP and nudging on SIGUSR1.
+#[cfg(unix)]
 async fn signals(svc: &Arc<Service>, notify: &Option<Arc<Notifier>>) {
     let reloads = Arc::new(sdnotify::Reloads::default());
     let mut term = signal(SignalKind::terminate()).ok();

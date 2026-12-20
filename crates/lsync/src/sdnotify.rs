@@ -5,8 +5,15 @@
 //!
 //! Outside systemd (no `NOTIFY_SOCKET`) every call is a no-op. A failed send
 //! is logged and otherwise ignored: the service never stops because its
-//! supervisor cannot be told something.
+//! supervisor cannot be told something. Windows has no systemd: there a
+//! `NOTIFY_SOCKET` is ignored (the logon task's supervisor watches the
+//! process itself).
 
+// Off Unix, `lsync serve` only asks `Notifier::from_env`, which finds no
+// systemd; the rest is for the Unix signal handling.
+#![cfg_attr(not(unix), allow(dead_code))]
+
+#[cfg(unix)]
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -24,6 +31,7 @@ enum Target {
 /// The service manager's notification socket.
 pub struct Notifier {
     target: Target,
+    #[cfg(unix)]
     sock: UnixDatagram,
 }
 
@@ -57,11 +65,28 @@ impl Notifier {
             debug!("NOTIFY_SOCKET {addr}: not a path or an abstract socket; not notifying");
             return Ok(None);
         };
-        let sock = UnixDatagram::unbound()?;
-        Ok(Some(Notifier { target, sock }))
+        #[cfg(unix)]
+        {
+            let sock = UnixDatagram::unbound()?;
+            Ok(Some(Notifier { target, sock }))
+        }
+        #[cfg(not(unix))]
+        {
+            debug!("NOTIFY_SOCKET {addr}: no systemd on this platform; not notifying");
+            let _ = target;
+            Ok(None)
+        }
     }
 
     /// Send one message: `KEY=VALUE` lines.
+    #[cfg(not(unix))]
+    pub fn send(&self, _msg: &str) -> std::io::Result<()> {
+        let _ = &self.target;
+        Ok(())
+    }
+
+    /// Send one message: `KEY=VALUE` lines.
+    #[cfg(unix)]
     pub fn send(&self, msg: &str) -> std::io::Result<()> {
         match &self.target {
             Target::Path(p) => self.sock.send_to(msg.as_bytes(), p).map(|_| ()),
@@ -117,7 +142,15 @@ pub fn reloading_message(monotonic_usec: u64) -> String {
     format!("RELOADING=1\nMONOTONIC_USEC={monotonic_usec}\nSTATUS=reloading the config")
 }
 
+/// A monotonic clock in microseconds (only systemd reads it, on Unix).
+#[cfg(windows)]
+pub fn monotonic_usec() -> u64 {
+    // SAFETY: no preconditions; milliseconds since the system started.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() * 1000 }
+}
+
 /// `CLOCK_MONOTONIC` in microseconds, the clock systemd compares with.
+#[cfg(unix)]
 pub fn monotonic_usec() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: ts is a valid timespec to write to; CLOCK_MONOTONIC exists everywhere we build.
@@ -204,6 +237,9 @@ mod tests {
         assert!(r.end());
     }
 
+    // The two tests below receive on a Unix datagram socket, which only
+    // systemd's platforms have (Windows never notifies).
+    #[cfg(unix)]
     #[test]
     fn the_watchdog_stops_pinging_while_the_service_is_stuck() {
         use std::sync::{Arc, Mutex};
@@ -276,6 +312,7 @@ mod tests {
         assert_eq!(watchdog_interval_from(Some("x"), None, 7), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn messages_reach_a_path_socket() {
         let d = tempfile::tempdir().unwrap();

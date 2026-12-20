@@ -16,7 +16,7 @@
 
 use crate::config::Resolved;
 use anyhow::{anyhow, bail, Result};
-use livesync_host::control::{client_sockets, current_uid, Client, ClientError};
+use livesync_host::control::{client_sockets, current_user_label, Client, ClientError};
 use livesync_host::paths::comparable;
 use livesync_host::protocol::{check_hello, code, method, Hello, Settings, StatusResult, VaultView};
 use livesync_host::service::same_server;
@@ -46,9 +46,9 @@ fn handshake(client: &mut Client, needs: &[&str]) -> Result<Hello> {
     match r {
         Ok(h) => Ok(h),
         Err(e) if e.code() == Some(code::FORBIDDEN) => bail!(
-            "the lsync service at {} does not let this user (uid {}) use it: {e}. Run lsync as the service's user, or join the service's socket group; or set LSYNC_RUNTIME_DIR to a folder of your own to run commands without it",
+            "the lsync service at {} does not let this user ({}) use it: {e}. Run lsync as the service's user, or join the service's socket group; or set LSYNC_RUNTIME_DIR to a folder of your own to run commands without it",
             client.path().display(),
-            current_uid()
+            current_user_label()
         ),
         Err(e @ ClientError::Version(_)) => bail!("{e}"),
         Err(e) => bail!("the lsync service at {}: {e}", client.path().display()),

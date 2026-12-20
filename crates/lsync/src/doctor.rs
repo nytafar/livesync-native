@@ -96,24 +96,38 @@ pub fn folder_access(folder: &Path, system: bool) -> Check {
     if let Err(e) = std::fs::read_dir(folder) {
         return access_error(folder, e);
     }
-    let c = std::ffi::CString::new(folder.as_os_str().as_encoded_bytes()).unwrap_or_default();
-    // SAFETY: c is a valid NUL-terminated path.
-    if unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+    if let Err(e) = can_write(folder) {
         return check(
             Level::Error,
             area,
-            format!(
-                "{} cannot be written by this user: {}",
-                folder.display(),
-                std::io::Error::last_os_error()
-            ),
+            format!("{} cannot be written by this user: {e}", folder.display()),
         );
     }
     check(Level::Ok, area, format!("{} can be read and written", folder.display()))
 }
 
+/// Whether this user may create files in `folder` (Unix: `access(W_OK |
+/// X_OK)`; Windows: the folder's ACL, asked by opening it for that).
+#[cfg(unix)]
+fn can_write(folder: &Path) -> std::io::Result<()> {
+    let c = std::ffi::CString::new(folder.as_os_str().as_encoded_bytes()).unwrap_or_default();
+    // SAFETY: c is a valid NUL-terminated path.
+    if unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn can_write(folder: &Path) -> std::io::Result<()> {
+    livesync_engine::platform::windows::can_write_dir(folder)
+}
+
 fn access_error(folder: &Path, e: std::io::Error) -> Check {
+    #[cfg(unix)]
     let tcc = cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EPERM);
+    #[cfg(not(unix))]
+    let tcc = false;
     let message = if tcc {
         format!(
             "{} cannot be read ({e}): macOS privacy protection. Grant Full Disk Access to {} (System Settings, Privacy & Security), or move the vault",
@@ -424,13 +438,17 @@ mod tests {
         std::fs::write(&f, "x").unwrap();
         assert_eq!(folder_access(&f, false).level, Level::Error);
         // Root reads everything; the mode check means nothing then.
-        if unsafe { libc::geteuid() } != 0 {
-            use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
+        let root = unsafe { libc::geteuid() } == 0;
+        #[cfg(not(unix))]
+        let root = false;
+        if !root {
+            use livesync_engine::platform::testutil;
             let ro = d.path().join("ro");
             std::fs::create_dir(&ro).unwrap();
-            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
+            testutil::set_read_only(&ro);
             let c = folder_access(&ro, false);
-            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).unwrap();
+            testutil::set_normal(&ro);
             assert_eq!(c.level, Level::Error, "{}", c.message);
             assert!(c.message.contains("cannot be written"));
         }

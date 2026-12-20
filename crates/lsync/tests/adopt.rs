@@ -8,7 +8,7 @@
 #[path = "../../livesync-engine/tests/common/mod.rs"]
 mod common;
 
-use common::{Mock, DB};
+use common::{os_env, Mock, DB};
 use livesync_model::path::path_to_id;
 use livesync_model::splitter::{chunk_file, SplitParams};
 use serde_json::{json, Value};
@@ -44,6 +44,7 @@ impl Machine {
     fn run(&self, args: &[&str], stdin: Option<&str>) -> Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lsync"));
         c.env_clear()
+            .envs(os_env())
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_STATE_HOME", self.root.join("state"))
@@ -423,6 +424,7 @@ async fn an_encrypted_vault_is_imported_adopted_and_synced() {
     let mut c = Command::new(env!("CARGO_BIN_EXE_lsync"));
     let out = c
         .env_clear()
+        .envs(os_env())
         .env("HOME", m.root.join("home"))
         .env("XDG_CONFIG_HOME", m.root.join("config"))
         .env("XDG_STATE_HOME", m.root.join("state"))

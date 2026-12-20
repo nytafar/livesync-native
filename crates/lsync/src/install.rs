@@ -1,6 +1,8 @@
 //! `lsync service install|uninstall|status|logs` (spec D14): `lsync serve`
 //! as a systemd user service (with `--linger` for a server without a
-//! login), a systemd system service (`--system`), or a macOS LaunchAgent.
+//! login), a systemd system service (`--system`), a macOS LaunchAgent, or
+//! a Windows logon task that runs the supervisor in [`crate::winservice`]
+//! (`schtasks`, no admin).
 //!
 //! Every path and every command goes through [`Ctx`], so the tests install
 //! into temp folders with a recording [`Runner`] and never reach the
@@ -9,7 +11,7 @@
 //! `loginctl`, `launchctl` and `journalctl` from `PATH`.
 
 use crate::config::Setup;
-use crate::unit::{self, Credential, Exec, SystemService, DROPIN_NAME, LAUNCHD_LABEL, UNIT_NAME};
+use crate::unit::{self, Credential, Exec, SystemService, DROPIN_NAME, LAUNCHD_LABEL, TASK_NAME, UNIT_NAME};
 use anyhow::{anyhow, bail, Context, Result};
 use livesync_host::config::Config;
 use livesync_host::secret::{SecretRef, StoreKind};
@@ -19,8 +21,9 @@ use std::path::{Path, PathBuf};
 #[derive(clap::Subcommand, Debug)]
 pub enum ServiceCmd {
     /// Install `lsync serve` as a service and start it: a systemd user
-    /// service (Linux), a system service with --system, or a LaunchAgent
-    /// (macOS). Run it again after an upgrade or a move of the binary
+    /// service (Linux), a system service with --system, a LaunchAgent
+    /// (macOS), or a logon task (Windows, Task Scheduler, no admin). Run it
+    /// again after an upgrade or a move of the binary
     Install {
         /// Let the user service run without a login (`loginctl
         /// enable-linger`): for a server, where a user service otherwise
@@ -62,7 +65,8 @@ pub enum ServiceCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Show the service's log (the journal, or ~/Library/Logs/lsync on macOS)
+    /// Show the service's log (the journal, ~/Library/Logs/lsync on macOS,
+    /// %LOCALAPPDATA%\lsync\logs on Windows)
     Logs {
         /// Keep following it
         #[arg(long, short = 'f')]
@@ -70,6 +74,15 @@ pub enum ServiceCmd {
         /// How many lines (default 100)
         #[arg(long, short = 'n')]
         lines: Option<usize>,
+    },
+    /// What the Windows logon task runs: `lsync serve`, started again after
+    /// a failure, with its log (see `lsync service install`)
+    #[command(hide = true)]
+    Run {
+        /// KEY=VALUE for `lsync serve`'s environment (a task has none of
+        /// its own)
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
     },
 }
 
@@ -89,14 +102,23 @@ pub trait Runner {
     fn interactive(&self, prog: &str, args: &[&str]) -> std::io::Result<i32>;
 }
 
-/// The programs on `PATH`.
+/// The programs on `PATH` (Windows: the system's own, from System32, never
+/// one that happens to be on `PATH` under that name).
 pub struct System;
+
+fn program(prog: &str) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()) {
+        return PathBuf::from(root).join("System32").join(format!("{prog}.exe"));
+    }
+    PathBuf::from(prog)
+}
 
 impl Runner for System {
     fn run(&self, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> std::io::Result<Ran> {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        let mut c = Command::new(prog);
+        let mut c = Command::new(program(prog));
         c.args(args)
             .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
@@ -114,7 +136,7 @@ impl Runner for System {
     }
 
     fn interactive(&self, prog: &str, args: &[&str]) -> std::io::Result<i32> {
-        Ok(std::process::Command::new(prog)
+        Ok(std::process::Command::new(program(prog))
             .args(args)
             .status()?
             .code()
@@ -127,7 +149,10 @@ impl Runner for System {
 pub enum Manager {
     SystemdUser,
     SystemdSystem,
+    #[cfg_attr(windows, allow(dead_code))]
     Launchd,
+    /// A Windows logon task ([`TASK_NAME`]).
+    TaskScheduler,
 }
 
 /// Everything install and uninstall touch.
@@ -154,6 +179,18 @@ pub struct Ctx<'a> {
     /// The users other than the service's who are in the group the config
     /// is given to ([`others_in_group`]; fake data in the unit tests).
     pub group_sharers: fn(user: &str, gid: u32) -> Vec<String>,
+    /// Windows: this user's SID, which the logon task names.
+    pub sid: String,
+    /// Windows: stop a running supervisor and wait for it (`None`: none
+    /// runs; `Some(false)`: it did not stop in time).
+    pub stop_supervisor: fn() -> Option<bool>,
+    /// Windows: whether the supervisor runs (`None`: unknown).
+    pub supervisor_running: fn() -> Option<bool>,
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn no_supervisor() -> Option<bool> {
+    None
 }
 
 impl Ctx<'_> {
@@ -170,6 +207,13 @@ impl Ctx<'_> {
 
     fn log_file(&self) -> PathBuf {
         self.log_dir.join("lsync.log")
+    }
+
+    /// `schtasks ARGS`, the task named.
+    fn schtasks(&self, args: &[&str]) -> Vec<String> {
+        let mut v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        v.extend(["/TN".to_string(), TASK_NAME.to_string()]);
+        v
     }
 
     fn systemctl(&self, args: &[&str]) -> Vec<String> {
@@ -204,7 +248,55 @@ impl Ctx<'_> {
     }
 }
 
+/// The real context of this process: Windows.
+#[cfg(windows)]
+pub fn real_ctx<'a>(setup: &'a Setup, runner: &'a dyn Runner) -> Result<Ctx<'a>> {
+    use livesync_engine::platform::windows::{account_name, current_user};
+    if setup.system {
+        bail!(NO_SYSTEM_SERVICE);
+    }
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let log_dir = crate::winservice::log_dir().ok_or_else(|| anyhow!("LOCALAPPDATA is not set"))?;
+    let unit_dir = log_dir.parent().map(Path::to_path_buf).unwrap_or_default();
+    let home = var("USERPROFILE").or_else(|| var("HOME")).map(PathBuf::from);
+    let exe = std::env::current_exe().context("finding this lsync binary")?;
+    let exe = std::fs::canonicalize(&exe).map(|p| plain_path(&p)).unwrap_or(exe);
+    let sid = current_user()
+        .map(|s| s.to_string_sid())
+        .context("reading this user's SID")?;
+    Ok(Ctx {
+        manager: Manager::TaskScheduler,
+        setup,
+        runner,
+        unit_dir,
+        log_dir,
+        etc: PathBuf::new(),
+        euid: geteuid(),
+        user: account_name(&sid),
+        uid: u32::MAX,
+        exe,
+        env: carried_env(home.as_deref(), &|k| var(k)),
+        ask_socket: true,
+        group_sharers: others_in_group,
+        sid,
+        stop_supervisor: || crate::winservice::stop_running(crate::winservice::SUPERVISOR_STOP_WAIT),
+        supervisor_running: || Some(crate::winservice::running()),
+    })
+}
+
+/// A path without the `\\?\` prefix `canonicalize` gives on Windows, when it
+/// means the same without it (a drive path short enough).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn plain_path(p: &Path) -> PathBuf {
+    let s = p.display().to_string();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.len() < 248 && rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p.to_path_buf(),
+    }
+}
+
 /// The real context of this process.
+#[cfg(not(windows))]
 pub fn real_ctx<'a>(setup: &'a Setup, runner: &'a dyn Runner) -> Result<Ctx<'a>> {
     let macos = cfg!(target_os = "macos");
     let manager = match (macos, setup.system) {
@@ -231,6 +323,7 @@ pub fn real_ctx<'a>(setup: &'a Setup, runner: &'a dyn Runner) -> Result<Ctx<'a>>
             let h = need_home()?;
             (h.join("Library/LaunchAgents"), h.join("Library/Logs/lsync"))
         }
+        Manager::TaskScheduler => unreachable!("Windows has its own real_ctx"),
     };
     let uid = livesync_host::control::current_uid();
     let exe = std::env::current_exe().context("finding this lsync binary")?;
@@ -254,6 +347,9 @@ pub fn real_ctx<'a>(setup: &'a Setup, runner: &'a dyn Runner) -> Result<Ctx<'a>>
         env,
         ask_socket: true,
         group_sharers: others_in_group,
+        sid: String::new(),
+        stop_supervisor: no_supervisor,
+        supervisor_running: no_supervisor,
     })
 }
 
@@ -326,6 +422,7 @@ impl livesync_host::secret::CredentialTool for SystemdCreds {
     }
 }
 
+#[cfg(unix)]
 pub fn geteuid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
@@ -340,6 +437,7 @@ pub struct User {
     pub home: PathBuf,
 }
 
+#[cfg(unix)]
 fn passwd(name: Option<&str>, uid: u32) -> Option<User> {
     let cname = match name {
         Some(n) => Some(std::ffi::CString::new(n).ok()?),
@@ -385,10 +483,12 @@ pub fn user_named(name: &str) -> Option<User> {
     passwd(Some(name), 0)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 pub fn user_name(uid: u32) -> Option<String> {
     passwd(None, uid).map(|u| u.name)
 }
 
+#[cfg(unix)]
 fn group(name: Option<&str>, gid: u32) -> Option<(String, u32)> {
     let cname = match name {
         Some(n) => Some(std::ffi::CString::new(n).ok()?),
@@ -421,6 +521,7 @@ fn group(name: Option<&str>, gid: u32) -> Option<(String, u32)> {
 }
 
 /// The members a group lists (`gr_mem`).
+#[cfg(unix)]
 fn group_members(gid: u32) -> Vec<String> {
     let mut buf = vec![0u8; 4096];
     loop {
@@ -444,6 +545,7 @@ fn group_members(gid: u32) -> Vec<String> {
 
 /// Every user's name, uid and primary group (`getpwent`, which keeps its
 /// place in process-wide state: one caller at a time).
+#[cfg(unix)]
 fn all_users() -> Vec<(String, u32, u32)> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -467,6 +569,56 @@ fn all_users() -> Vec<(String, u32, u32)> {
     }
     out
 }
+
+// Windows has no user and group databases of this kind and no system
+// service (`real_ctx` refuses `--system`): the system service's code
+// compiles there, but finds no users, groups or root, and would refuse.
+#[cfg(not(unix))]
+pub fn geteuid() -> u32 {
+    u32::MAX
+}
+
+#[cfg(not(unix))]
+fn passwd(_name: Option<&str>, _uid: u32) -> Option<User> {
+    None
+}
+
+#[cfg(not(unix))]
+fn group(_name: Option<&str>, _gid: u32) -> Option<(String, u32)> {
+    None
+}
+
+#[cfg(not(unix))]
+fn group_members(_gid: u32) -> Vec<String> {
+    vec![]
+}
+
+#[cfg(not(unix))]
+fn all_users() -> Vec<(String, u32, u32)> {
+    vec![]
+}
+
+#[cfg(not(unix))]
+fn share_config(_dir: &Path, _gid: u32, _group: &str) -> Result<Vec<String>> {
+    bail!(NO_SYSTEM_SERVICE)
+}
+
+#[cfg(not(unix))]
+fn create_for_service(_path: &Path, _uid: u32, _gid: u32, _mode: u32) -> std::result::Result<bool, String> {
+    Err(NO_SYSTEM_SERVICE.into())
+}
+
+#[cfg(not(unix))]
+pub fn exe_not_roots(_exe: &Path) -> Option<String> {
+    Some(NO_SYSTEM_SERVICE.into())
+}
+
+/// Why there is no `--system` service on this platform.
+pub const NO_SYSTEM_SERVICE: &str = if cfg!(windows) {
+    "a system service is not supported on Windows; `lsync service install` installs a logon task for this user"
+} else {
+    "a system service is not supported on macOS; `lsync service install` installs a LaunchAgent for this user"
+};
 
 /// The users besides `user` (and root, who reads everything anyway) whose
 /// primary group is `gid`, or whom the group lists as members.
@@ -555,14 +707,12 @@ fn write_service_file(path: &Path, text: &str, force: bool) -> Result<bool> {
     ));
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         let _ = std::fs::remove_file(&tmp);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&tmp)
-            .with_context(|| format!("writing {}", tmp.display()))?;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o644);
+        let mut f = o.open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
     }
@@ -789,6 +939,7 @@ fn system_config_dir(ctx: &Ctx, print: bool) -> Result<(PathBuf, Option<String>)
 
 /// Open `name` in the folder `dir` without following a symlink there.
 /// `Ok(None)` when there is nothing by that name.
+#[cfg(unix)]
 fn open_no_follow(dir: &std::fs::File, name: &str) -> std::io::Result<Option<std::fs::File>> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let cname = std::ffi::CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
@@ -814,6 +965,7 @@ fn open_no_follow(dir: &std::fs::File, name: &str) -> std::io::Result<Option<std
 }
 
 /// A folder opened without following a symlink at its last component.
+#[cfg(unix)]
 fn open_dir(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -834,6 +986,7 @@ fn open_dir(path: &Path) -> std::io::Result<std::fs::File> {
 /// else owns or can write, a symlink or a hard link at a known name could
 /// have been planted. Anything else in the folder is
 /// left as it is. The lines to print.
+#[cfg(unix)]
 fn share_config(dir: &Path, gid: u32, group: &str) -> Result<Vec<String>> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let me = geteuid();
@@ -883,6 +1036,7 @@ fn share_config(dir: &Path, gid: u32, group: &str) -> Result<Vec<String>> {
 
 /// Whether only root can change the folder `md` (`me`, root, or this
 /// process in the tests): root's, and writable by nobody else unless sticky.
+#[cfg(unix)]
 fn only_root_changes(md: &std::fs::Metadata, me: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
     let sticky = md.mode() & 0o1000 != 0;
@@ -893,6 +1047,7 @@ fn only_root_changes(md: &std::fs::Metadata, me: u32) -> bool {
 /// folder on the way, and every folder a symlink on the way leads through,
 /// must be one only root can change, so nobody else can have redirected
 /// it. (A symlink found in such a folder is root's choice.)
+#[cfg(unix)]
 fn resolve_root_only(path: &Path, me: u32) -> std::result::Result<PathBuf, String> {
     use std::collections::VecDeque;
     use std::path::Component;
@@ -967,6 +1122,7 @@ fn resolve_root_only(path: &Path, me: u32) -> std::result::Result<PathBuf, Strin
 /// (left as it is). Only under a folder that only root can change, reached without
 /// anyone else's symlink ([`resolve_root_only`]); the new folders are made
 /// root's and handed over, by descriptor, only once they all exist.
+#[cfg(unix)]
 fn create_for_service(path: &Path, uid: u32, gid: u32, mode: u32) -> std::result::Result<bool, String> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::PermissionsExt;
@@ -1134,6 +1290,7 @@ fn file_store_passphrases(cfg: &Config) -> Vec<String> {
 /// Why the system unit should not run `exe`: it, or a folder above it, can
 /// be changed by a user other than root (who could then run code as the
 /// service's user, at every start and reload). `None` when only root can.
+#[cfg(unix)]
 pub fn exe_not_roots(exe: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let mut p = Some(exe);
@@ -1201,6 +1358,44 @@ pub fn run(setup: &Setup, cmd: ServiceCmd) -> Result<u8> {
             Ok(if st["installed"] == true { 0 } else { 3 })
         }
         ServiceCmd::Logs { follow, lines } => logs(&ctx, follow, lines.unwrap_or(100)),
+        ServiceCmd::Run { env } => supervise(&ctx, &env),
+    }
+}
+
+/// `lsync service run`: the Windows supervisor ([`crate::winservice`]).
+fn supervise(ctx: &Ctx, env: &[String]) -> Result<u8> {
+    let env = env
+        .iter()
+        .map(|e| {
+            e.split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .ok_or_else(|| anyhow!("--env {e:?}: give KEY=VALUE"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let global = global_args(ctx);
+    #[cfg(windows)]
+    {
+        crate::winservice::supervise(&global, &env)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (global, env);
+        bail!("`lsync service run` is what the Windows logon task runs; here the service manager runs `lsync serve` itself (`lsync service install`)")
+    }
+}
+
+/// The arguments before the subcommand that the service needs: the config
+/// file given with `--config`, absolute.
+fn global_args(ctx: &Ctx) -> Vec<String> {
+    match &ctx.setup.explicit {
+        Some(p) => vec![
+            "--config".into(),
+            std::path::absolute(p)
+                .unwrap_or_else(|_| p.clone())
+                .display()
+                .to_string(),
+        ],
+        None => vec![],
     }
 }
 
@@ -1232,7 +1427,89 @@ pub fn install(ctx: &Ctx, o: &InstallOpts) -> Result<Vec<String>> {
         Manager::SystemdUser => install_user(ctx, o),
         Manager::SystemdSystem => install_system(ctx, o, &cfg, system_dir.expect("set above")),
         Manager::Launchd => install_launchd(ctx, o),
+        Manager::TaskScheduler => install_task(ctx, o),
     }
+}
+
+/// The task's XML, as Task Scheduler has it (`None`: no such task).
+fn registered_task(ctx: &Ctx) -> Option<String> {
+    ctx.may("schtasks", &ctx.schtasks(&["/Query", "/XML", "ONE"]))
+        .filter(|r| r.ok)
+        .map(|r| r.stdout)
+}
+
+/// Stop a running service before its task changes or goes: the supervisor
+/// stops `lsync serve` gently; then the task is ended (no error when it
+/// did not run).
+fn stop_task(ctx: &Ctx, out: &mut Vec<String>) {
+    match (ctx.stop_supervisor)() {
+        Some(true) => out.push("stopped the running service".into()),
+        Some(false) => out.push("warning: the running service did not stop in time; ending its task".into()),
+        None => {}
+    }
+    let _ = ctx.may("schtasks", &ctx.schtasks(&["/End"]));
+}
+
+/// The Windows logon task: what the supervisor is started with.
+fn task_exec(ctx: &Ctx) -> Exec {
+    let mut argv = vec![ctx.exe.display().to_string()];
+    argv.extend(global_args(ctx));
+    argv.extend(["service".to_string(), "run".to_string()]);
+    Exec {
+        argv,
+        reload: vec![],
+        env: ctx.env.clone(),
+    }
+}
+
+/// Task Scheduler reads a task's XML from a file, in UTF-16 with a BOM as
+/// it declares.
+fn write_task_xml(path: &Path, text: &str) -> Result<()> {
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in text.replace('\n', "\r\n").encode_utf16() {
+        bytes.extend(u.to_le_bytes());
+    }
+    std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
+}
+
+fn install_task(ctx: &Ctx, o: &InstallOpts) -> Result<Vec<String>> {
+    let text = unit::windows_task(&task_exec(ctx), &ctx.sid);
+    if o.print {
+        return Ok(vec![format!("<!-- Task Scheduler: \\{TASK_NAME} -->"), text]);
+    }
+    if let Some(old) = registered_task(ctx) {
+        if !unit::is_our_task(&old) && !o.force {
+            bail!(
+                "a task named \\{TASK_NAME} exists in Task Scheduler and was not registered by lsync; rename or remove it, or give --force to replace it"
+            );
+        }
+    }
+    std::fs::create_dir_all(&ctx.log_dir).with_context(|| format!("creating {}", ctx.log_dir.display()))?;
+    let mut out = vec![];
+    stop_task(ctx, &mut out);
+    let xml = ctx.log_dir.join(format!(".lsync-task-{}.xml", std::process::id()));
+    write_task_xml(&xml, &text)?;
+    let created = ctx.must(
+        "schtasks",
+        &ctx.schtasks(&["/Create", "/F", "/XML", &xml.display().to_string()]),
+    );
+    let _ = std::fs::remove_file(&xml);
+    created?;
+    if o.no_start {
+        out.push(format!(
+            "registered the logon task \\{TASK_NAME}; it starts at the next sign-in (or `schtasks /Run /TN {TASK_NAME}`)"
+        ));
+    } else {
+        ctx.must("schtasks", &ctx.schtasks(&["/Run"]))?;
+        out.push(format!(
+            "registered and started the logon task \\{TASK_NAME}; it starts at every sign-in"
+        ));
+    }
+    out.push(format!(
+        "logs: lsync service logs -f ({})   status: lsync service status",
+        ctx.log_file().display()
+    ));
+    Ok(out)
 }
 
 /// Whether the user's service manager reads units from `dir` (`None`: it
@@ -1543,6 +1820,23 @@ pub fn uninstall(ctx: &Ctx, force: bool) -> Result<Vec<String>> {
             }
             out.push(format!("the logs stay in {}", ctx.log_dir.display()));
         }
+        Manager::TaskScheduler => match registered_task(ctx) {
+            None => {
+                stop_task(ctx, &mut out);
+                out.push(format!("the logon task \\{TASK_NAME} was not installed"));
+            }
+            Some(old) => {
+                if !unit::is_our_task(&old) && !force {
+                    bail!(
+                        "the task \\{TASK_NAME} was not registered by lsync; remove it yourself (`schtasks /Delete /TN {TASK_NAME}`), or give --force"
+                    );
+                }
+                stop_task(ctx, &mut out);
+                ctx.must("schtasks", &ctx.schtasks(&["/Delete", "/F"]))?;
+                out.push(format!("removed the logon task \\{TASK_NAME}"));
+                out.push(format!("the logs stay in {}", ctx.log_dir.display()));
+            }
+        },
     }
     out.push(format!(
         "the config ({}) and the vaults' state stay",
@@ -1572,16 +1866,25 @@ fn linger(ctx: &Ctx) -> Option<bool> {
 /// The service's state, as `service status --json` prints it.
 pub fn status(ctx: &Ctx) -> Value {
     let path = ctx.unit_file();
-    let text = std::fs::read_to_string(&path).ok();
+    let (unit_file, text, ours) = if ctx.manager == Manager::TaskScheduler {
+        let t = registered_task(ctx);
+        let ours = t.as_deref().is_some_and(unit::is_our_task);
+        (format!("Task Scheduler \\{TASK_NAME}"), t, ours)
+    } else {
+        let t = std::fs::read_to_string(&path).ok();
+        let ours = t.as_deref().is_some_and(unit::is_ours);
+        (path.display().to_string(), t, ours)
+    };
     let mut v = json!({
         "manager": match ctx.manager {
             Manager::SystemdUser => "systemd-user",
             Manager::SystemdSystem => "systemd-system",
             Manager::Launchd => "launchd",
+            Manager::TaskScheduler => "task-scheduler",
         },
-        "unit_file": path.display().to_string(),
+        "unit_file": unit_file,
         "installed": text.is_some(),
-        "ours": text.as_deref().is_some_and(unit::is_ours),
+        "ours": ours,
         "config": ctx.setup.config_file.display().to_string(),
     });
     match ctx.manager {
@@ -1610,6 +1913,13 @@ pub fn status(ctx: &Ctx) -> Value {
             v["active"] = json!(state);
             v["log"] = json!(ctx.log_file().display().to_string());
         }
+        Manager::TaskScheduler => {
+            if let Some(t) = &text {
+                v["enabled"] = json!(if task_enabled(t) { "enabled" } else { "disabled" });
+            }
+            v["active"] = json!((ctx.supervisor_running)().map(|r| if r { "running" } else { "stopped" }));
+            v["log"] = json!(ctx.log_file().display().to_string());
+        }
     }
     if ctx.ask_socket {
         v["socket"] = socket_state();
@@ -1633,6 +1943,23 @@ pub fn socket_state() -> Value {
         Ok(None) => json!({"answers": false, "looked_at": looked}),
         Err(e) => json!({"answers": false, "looked_at": looked, "error": e.to_string()}),
     }
+}
+
+/// Whether a task's XML has it enabled: the task's own `<Enabled>` in
+/// `<Settings>` (an idle setting's does not count).
+fn task_enabled(xml: &str) -> bool {
+    let Some(settings) = xml
+        .split("<Settings>")
+        .nth(1)
+        .and_then(|s| s.split("</Settings>").next())
+    else {
+        return true;
+    };
+    let own = match (settings.find("<IdleSettings>"), settings.find("</IdleSettings>")) {
+        (Some(a), Some(b)) if a < b => format!("{}{}", &settings[..a], &settings[b..]),
+        _ => settings.to_string(),
+    };
+    !own.contains("<Enabled>false</Enabled>")
 }
 
 pub fn status_lines(st: &Value) -> Vec<String> {
@@ -1723,6 +2050,12 @@ fn logs(ctx: &Ctx, follow: bool, lines: usize) -> Result<u8> {
             }
             args.push(&fs);
             ctx.runner.interactive("tail", &args)?
+        }
+        Manager::TaskScheduler => {
+            #[cfg(windows)]
+            return crate::winservice::show_log(&ctx.log_file(), lines, follow);
+            #[cfg(not(windows))]
+            bail!("a Windows logon task's log is read on Windows")
         }
     };
     Ok(u8::try_from(code).unwrap_or(1))
@@ -1846,7 +2179,10 @@ pub fn refresh_dropin(ctx: &Ctx, named: &Named) -> Vec<String> {
     out
 }
 
-#[cfg(test)]
+// systemd units and LaunchAgents, installed for real users and groups of
+// the Unix user database (getpwuid, root-owned binaries, modes): Unix only.
+// The Windows logon task has its own tests below.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use livesync_host::config::Dirs;
@@ -2956,5 +3292,287 @@ mod tests {
                 ("LSYNC_RUNTIME_DIR".to_string(), "/tb/a/run".to_string())
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+    use livesync_host::config::Dirs;
+    use std::cell::RefCell;
+
+    /// Records every command; answers from a script (first matching prefix).
+    #[derive(Default)]
+    struct Fake {
+        calls: RefCell<Vec<String>>,
+        /// (command line prefix, stdout, ok)
+        answers: Vec<(String, String, bool)>,
+    }
+
+    impl Runner for Fake {
+        fn run(&self, prog: &str, args: &[&str], _stdin: Option<&[u8]>) -> std::io::Result<Ran> {
+            let line = format!("{prog} {}", args.join(" "));
+            self.calls.borrow_mut().push(line.clone());
+            let a = self.answers.iter().find(|(p, _, _)| line.starts_with(p.as_str()));
+            Ok(Ran {
+                ok: a.is_none_or(|a| a.2),
+                stdout: a.map(|a| a.1.clone()).unwrap_or_default(),
+                stderr: String::new(),
+            })
+        }
+        fn interactive(&self, prog: &str, args: &[&str]) -> std::io::Result<i32> {
+            self.calls.borrow_mut().push(format!("{prog} {}", args.join(" ")));
+            Ok(0)
+        }
+    }
+
+    fn setup(root: &Path) -> Setup {
+        let dirs = Dirs {
+            home: Some(root.join("home")),
+            config: root.join("config").join("lsync"),
+            state: root.join("state").join("lsync"),
+        };
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        let folder = root.join("srv").join("Notes").display().to_string().replace('\\', "/");
+        std::fs::write(
+            dirs.config_file(),
+            format!("[account.home]\nurl = \"http://127.0.0.1:5984\"\nusername = \"u\"\n\n[vault.notes]\naccount = \"home\"\ndatabase = \"notes\"\nfolder = \"{folder}\"\n"),
+        )
+        .unwrap();
+        Setup {
+            config_file: dirs.config_file(),
+            dirs,
+            explicit: None,
+            system: false,
+        }
+    }
+
+    fn stopped() -> Option<bool> {
+        Some(true)
+    }
+
+    fn ctx<'a>(root: &Path, setup: &'a Setup, runner: &'a Fake) -> Ctx<'a> {
+        Ctx {
+            manager: Manager::TaskScheduler,
+            setup,
+            runner,
+            unit_dir: root.join("local").join("lsync"),
+            log_dir: root.join("local").join("lsync").join("logs"),
+            etc: PathBuf::new(),
+            euid: u32::MAX,
+            user: r"HOST\anna".into(),
+            uid: u32::MAX,
+            exe: PathBuf::from(r"C:\Program Files\lsync\lsync.exe"),
+            env: vec![("LSYNC_RUNTIME_DIR".into(), r"D:\run".into())],
+            ask_socket: false,
+            group_sharers: |_, _| vec![],
+            sid: "S-1-5-21-1-2-3-1001".into(),
+            stop_supervisor: no_supervisor,
+            supervisor_running: no_supervisor,
+        }
+    }
+
+    const OURS: &str = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task><RegistrationInfo><Description>lsync: folders. Written by `lsync service install`; ...</Description></RegistrationInfo><Settings><IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd></IdleSettings><Enabled>true</Enabled></Settings></Task>";
+
+    #[test]
+    fn install_registers_the_logon_task_and_starts_it() {
+        let d = tempfile::tempdir().unwrap();
+        let s = setup(d.path());
+        let fake = Fake {
+            answers: vec![("schtasks /Query".into(), String::new(), false)],
+            ..Default::default()
+        };
+        let mut c = ctx(d.path(), &s, &fake);
+        c.stop_supervisor = stopped;
+        let out = install(&c, &InstallOpts::default()).unwrap();
+        let calls = fake.calls.borrow().clone();
+        assert_eq!(calls[0], "schtasks /Query /XML ONE /TN lsync");
+        assert_eq!(calls[1], "schtasks /End /TN lsync", "{calls:?}");
+        assert!(calls[2].starts_with("schtasks /Create /F /XML "), "{calls:?}");
+        assert!(calls[2].ends_with(" /TN lsync"), "{calls:?}");
+        assert_eq!(calls[3], "schtasks /Run /TN lsync");
+        assert_eq!(calls.len(), 4);
+        assert!(out.iter().any(|l| l.contains("stopped the running service")), "{out:?}");
+        assert!(out.iter().any(|l| l.contains("registered and started")), "{out:?}");
+        // The XML file is gone again, and the log folder is there.
+        let left: Vec<_> = std::fs::read_dir(&c.log_dir).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn the_task_xml_is_utf16_with_a_bom_as_it_declares() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("t.xml");
+        write_task_xml(&p, "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task>Ås</Task>\n").unwrap();
+        let b = std::fs::read(&p).unwrap();
+        assert_eq!(&b[..2], &[0xFF, 0xFE]);
+        let units: Vec<u16> = b[2..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let text = String::from_utf16(&units).unwrap();
+        assert!(text.ends_with("<Task>Ås</Task>\r\n"), "{text:?}");
+    }
+
+    #[test]
+    fn print_shows_the_task_and_changes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let s = setup(d.path());
+        let fake = Fake::default();
+        let c = ctx(d.path(), &s, &fake);
+        let out = install(
+            &c,
+            &InstallOpts {
+                print: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out[1].replace("&quot;", "\"").contains(
+                r#"--headless "C:\Program Files\lsync\lsync.exe" service run --env LSYNC_RUNTIME_DIR=D:\run"#
+            ),
+            "{}",
+            out[1]
+        );
+        assert!(out[1].contains("<UserId>S-1-5-21-1-2-3-1001</UserId>"));
+        assert!(fake.calls.borrow().is_empty());
+        assert!(!c.log_dir.exists());
+    }
+
+    #[test]
+    fn a_task_lsync_did_not_register_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let s = setup(d.path());
+        let theirs = "<Task><RegistrationInfo><Description>Backup</Description></RegistrationInfo></Task>";
+        let fake = Fake {
+            answers: vec![("schtasks /Query".into(), theirs.into(), true)],
+            ..Default::default()
+        };
+        let c = ctx(d.path(), &s, &fake);
+        let e = install(&c, &InstallOpts::default()).unwrap_err();
+        assert!(e.to_string().contains("not registered by lsync"), "{e}");
+        let e = uninstall(&c, false).unwrap_err();
+        assert!(e.to_string().contains("not registered by lsync"), "{e}");
+        assert_eq!(fake.calls.borrow().len(), 2, "only the queries");
+        // --force replaces it.
+        install(
+            &c,
+            &InstallOpts {
+                force: true,
+                no_start: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(fake.calls.borrow().iter().any(|c| c.starts_with("schtasks /Create")));
+        assert!(!fake.calls.borrow().iter().any(|c| c.starts_with("schtasks /Run")));
+    }
+
+    #[test]
+    fn uninstall_stops_the_service_and_removes_the_task() {
+        let d = tempfile::tempdir().unwrap();
+        let s = setup(d.path());
+        let fake = Fake {
+            answers: vec![("schtasks /Query".into(), OURS.into(), true)],
+            ..Default::default()
+        };
+        let mut c = ctx(d.path(), &s, &fake);
+        c.stop_supervisor = stopped;
+        let out = uninstall(&c, false).unwrap();
+        let calls = fake.calls.borrow().clone();
+        assert_eq!(
+            calls,
+            [
+                "schtasks /Query /XML ONE /TN lsync",
+                "schtasks /End /TN lsync",
+                "schtasks /Delete /F /TN lsync"
+            ]
+        );
+        assert!(out.iter().any(|l| l.contains("removed the logon task")), "{out:?}");
+        assert!(out.iter().any(|l| l.contains("the logs stay")), "{out:?}");
+        // Nothing installed: said so, no error.
+        let none = Fake {
+            answers: vec![("schtasks /Query".into(), String::new(), false)],
+            ..Default::default()
+        };
+        let c = ctx(d.path(), &s, &none);
+        let out = uninstall(&c, false).unwrap();
+        assert!(out.iter().any(|l| l.contains("was not installed")), "{out:?}");
+    }
+
+    #[test]
+    fn status_reads_the_task_and_the_supervisor() {
+        let d = tempfile::tempdir().unwrap();
+        let s = setup(d.path());
+        let fake = Fake {
+            answers: vec![("schtasks /Query".into(), OURS.into(), true)],
+            ..Default::default()
+        };
+        let mut c = ctx(d.path(), &s, &fake);
+        c.supervisor_running = stopped;
+        let st = status(&c);
+        assert_eq!(st["manager"], "task-scheduler");
+        assert_eq!(st["installed"], true);
+        assert_eq!(st["ours"], true);
+        assert_eq!(st["enabled"], "enabled");
+        assert_eq!(st["active"], "running");
+        let lines = status_lines(&st);
+        assert!(lines[0].contains(r"Task Scheduler \lsync"), "{lines:?}");
+        assert!(!task_enabled(&OURS.replace(
+            "<Enabled>true</Enabled></Settings>",
+            "<Enabled>false</Enabled></Settings>"
+        )));
+        assert!(task_enabled(
+            "<Task><Settings><IdleSettings><Enabled>false</Enabled></IdleSettings></Settings></Task>"
+        ));
+    }
+
+    #[test]
+    fn the_system_service_and_its_options_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let s = setup(d.path());
+        let fake = Fake::default();
+        let c = ctx(d.path(), &s, &fake);
+        let e = install(
+            &c,
+            &InstallOpts {
+                linger: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("--linger"), "{e}");
+        let e = install(
+            &c,
+            &InstallOpts {
+                run_as: Some("x".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("--run-as"), "{e}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_real_context_refuses_a_system_service() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = setup(d.path());
+        s.system = true;
+        let e = real_ctx(&s, &System).err().unwrap();
+        assert!(e.to_string().contains("not supported on Windows"), "{e}");
+        s.system = false;
+        let c = real_ctx(&s, &System).unwrap();
+        assert_eq!(c.manager, Manager::TaskScheduler);
+        assert!(c.sid.starts_with("S-1-"), "{}", c.sid);
+        assert!(!c.exe.display().to_string().starts_with(r"\\?\"), "{}", c.exe.display());
+    }
+
+    #[test]
+    fn verbatim_paths_are_shown_plain_when_they_can_be() {
+        assert_eq!(
+            plain_path(Path::new(r"\\?\C:\a\lsync.exe")),
+            PathBuf::from(r"C:\a\lsync.exe")
+        );
+        let unc = Path::new(r"\\?\UNC\server\share\lsync.exe");
+        assert_eq!(plain_path(unc), unc.to_path_buf());
     }
 }

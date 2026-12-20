@@ -1,6 +1,7 @@
 //! The service definitions `lsync service install` writes (spec D14): a
-//! systemd user unit, a systemd system unit with its drop-in, and a macOS
-//! LaunchAgent. Pure text; [`crate::install`] puts them in place.
+//! systemd user unit, a systemd system unit with its drop-in, a macOS
+//! LaunchAgent, and a Windows logon task (Task Scheduler XML). Pure text;
+//! [`crate::install`] puts them in place.
 
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,12 @@ pub const UNIT_NAME: &str = "lsync.service";
 /// changes.
 pub const DROPIN_NAME: &str = "lsync-vaults.conf";
 pub const LAUNCHD_LABEL: &str = "no.nyta.lsync";
+/// The Windows logon task (`schtasks /TN lsync`), in the root folder of
+/// Task Scheduler (a user may not make folders there without admin).
+pub const TASK_NAME: &str = "lsync";
+/// How long the Windows supervisor waits before it starts `lsync serve`
+/// again after a failure, as `RestartSec=10` and `ThrottleInterval` do.
+pub const RESTART_SECS: u64 = 10;
 /// The first line of every file lsync writes, so it only ever replaces or
 /// removes its own.
 pub const MARKER: &str = "Written by `lsync service install`";
@@ -19,6 +26,16 @@ const DESCRIPTION: &str = "lsync: folders in two-way sync with a LiveSync CouchD
 /// Whether a file (its text) was written by lsync.
 pub fn is_ours(text: &str) -> bool {
     text.lines().take(3).any(|l| l.contains(MARKER))
+}
+
+/// Whether a Windows task (its XML, as `schtasks /Query /XML` gives it
+/// back, reordered by Task Scheduler) was registered by lsync: its
+/// description says so.
+pub fn is_our_task(xml: &str) -> bool {
+    xml.split("<Description>")
+        .nth(1)
+        .and_then(|d| d.split("</Description>").next())
+        .is_some_and(|d| d.contains(MARKER))
 }
 
 /// One argument of `ExecStart=`: quoted when it has to be, `%` and `$` kept
@@ -229,6 +246,103 @@ pub fn launchd_plist(exec: &Exec, log_file: &Path) -> String {
     s
 }
 
+/// One argument of a Windows command line, quoted as `CommandLineToArgvW`
+/// (and Rust's own argument parser) splits it: in quotes when it has a
+/// space, a tab or a quote, its backslashes doubled only before a quote.
+pub fn win_arg(s: &str) -> String {
+    if !s.is_empty() && !s.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '"')) {
+        return s.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in s.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+            }
+            c => {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                out.push(c);
+                slashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
+
+/// The Windows logon task for the user `user_sid`: at their logon, the
+/// supervisor `lsync service run` (which starts `lsync serve`, restarts it
+/// after a failure and keeps its log) under a console host without a
+/// window, at normal priority, on batteries too, never stopped for running
+/// long. `exec.argv` is the supervisor's command line; the environment
+/// goes to it as `--env KEY=VALUE` (a task has no environment of its own).
+pub fn windows_task(exec: &Exec, user_sid: &str) -> String {
+    let mut args = vec!["--headless".to_string()];
+    args.extend(exec.argv.iter().map(|a| win_arg(a)));
+    for (k, v) in &exec.env {
+        args.push("--env".into());
+        args.push(win_arg(&format!("{k}={v}")));
+    }
+    let user = xml(user_sid);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+         <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+         \x20 <RegistrationInfo>\n\
+         \x20   <Description>{DESCRIPTION}. {MARKER}; `lsync service install` rewrites it and `lsync service uninstall` removes it.</Description>\n\
+         \x20   <Documentation>{DOCS}</Documentation>\n\
+         \x20   <URI>\\{TASK_NAME}</URI>\n\
+         \x20 </RegistrationInfo>\n\
+         \x20 <Triggers>\n\
+         \x20   <LogonTrigger>\n\
+         \x20     <Enabled>true</Enabled>\n\
+         \x20     <UserId>{user}</UserId>\n\
+         \x20   </LogonTrigger>\n\
+         \x20 </Triggers>\n\
+         \x20 <Principals>\n\
+         \x20   <Principal id=\"Author\">\n\
+         \x20     <UserId>{user}</UserId>\n\
+         \x20     <LogonType>InteractiveToken</LogonType>\n\
+         \x20     <RunLevel>LeastPrivilege</RunLevel>\n\
+         \x20   </Principal>\n\
+         \x20 </Principals>\n\
+         \x20 <Settings>\n\
+         \x20   <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
+         \x20   <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+         \x20   <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+         \x20   <AllowHardTerminate>true</AllowHardTerminate>\n\
+         \x20   <StartWhenAvailable>false</StartWhenAvailable>\n\
+         \x20   <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n\
+         \x20   <IdleSettings>\n\
+         \x20     <StopOnIdleEnd>false</StopOnIdleEnd>\n\
+         \x20     <RestartOnIdle>false</RestartOnIdle>\n\
+         \x20   </IdleSettings>\n\
+         \x20   <AllowStartOnDemand>true</AllowStartOnDemand>\n\
+         \x20   <Enabled>true</Enabled>\n\
+         \x20   <Hidden>false</Hidden>\n\
+         \x20   <RunOnlyIfIdle>false</RunOnlyIfIdle>\n\
+         \x20   <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
+         \x20   <Priority>5</Priority>\n\
+         \x20   <RestartOnFailure>\n\
+         \x20     <Interval>PT1M</Interval>\n\
+         \x20     <Count>999</Count>\n\
+         \x20   </RestartOnFailure>\n\
+         \x20 </Settings>\n\
+         \x20 <Actions Context=\"Author\">\n\
+         \x20   <Exec>\n\
+         \x20     <Command>%SystemRoot%\\System32\\conhost.exe</Command>\n\
+         \x20     <Arguments>{}</Arguments>\n\
+         \x20   </Exec>\n\
+         \x20 </Actions>\n\
+         </Task>\n",
+        xml(&args.join(" "))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,5 +535,52 @@ mod tests {
         )
         .unwrap();
         verify("system", &sys, &[]);
+    }
+
+    #[test]
+    fn windows_arguments_are_quoted_as_windows_splits_them() {
+        assert_eq!(win_arg("serve"), "serve");
+        assert_eq!(
+            win_arg(r"C:\Program Files\lsync\lsync.exe"),
+            r#""C:\Program Files\lsync\lsync.exe""#
+        );
+        assert_eq!(win_arg(r"C:\a b\"), r#""C:\a b\\""#);
+        assert_eq!(win_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(win_arg(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(win_arg(""), r#""""#);
+        assert_eq!(win_arg(r"C:\no\spaces"), r"C:\no\spaces");
+    }
+
+    #[test]
+    fn the_windows_task_runs_the_supervisor_at_logon_without_a_window() {
+        let e = Exec {
+            argv: vec![
+                r"C:\Users\Bjørn Ås\lsync\lsync.exe".into(),
+                "--config".into(),
+                r"D:\a & b\lsync.toml".into(),
+                "service".into(),
+                "run".into(),
+            ],
+            reload: vec![],
+            env: vec![("LSYNC_RUNTIME_DIR".into(), r"D:\run dir".into())],
+        };
+        let t = windows_task(&e, "S-1-5-21-1-2-3-1001");
+        assert!(is_our_task(&t), "{t}");
+        assert!(!is_our_task("<Task><Description>a backup job</Description></Task>"));
+        assert!(t.contains("<UserId>S-1-5-21-1-2-3-1001</UserId>"));
+        assert!(
+            t.contains("<LogonType>InteractiveToken</LogonType>"),
+            "never a stored password"
+        );
+        assert!(t.contains("<RunLevel>LeastPrivilege</RunLevel>"), "no admin");
+        assert!(t.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(t.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(t.contains("<Command>%SystemRoot%\\System32\\conhost.exe</Command>"));
+        // XML escapes the quotes; Task Scheduler reads them back.
+        let t = t.replace("&quot;", "\"");
+        assert!(
+            t.contains(r#"<Arguments>--headless "C:\Users\Bjørn Ås\lsync\lsync.exe" --config "D:\a &amp; b\lsync.toml" service run --env "LSYNC_RUNTIME_DIR=D:\run dir"</Arguments>"#),
+            "{t}"
+        );
     }
 }

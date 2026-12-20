@@ -15,6 +15,8 @@ mod sdnotify;
 mod serve;
 mod service;
 mod unit;
+#[cfg(windows)]
+mod winservice;
 
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -352,6 +354,9 @@ fn keyring_may_prompt(cmd: &Cmd, terminal: bool) -> bool {
 
 fn run(cli: Cli, matches: &clap::ArgMatches) -> Result<u8> {
     let mut overrides = cli.overrides.clone();
+    if cli.system && cfg!(windows) {
+        anyhow::bail!("--system: {}", install::NO_SYSTEM_SERVICE);
+    }
     if cli.system {
         livesync_host::control::use_system_service();
     }
@@ -754,6 +759,16 @@ fn reload(json: bool) -> Result<u8> {
 }
 
 /// Local wall-clock time of a timestamp, `HH:MM:SS`.
+#[cfg(windows)]
+pub(crate) fn clock(ms: i64) -> String {
+    match livesync_engine::platform::windows::local_hms(ms) {
+        Some((h, m, s)) => format!("{h:02}:{m:02}:{s:02}"),
+        None => ms.to_string(),
+    }
+}
+
+/// Local wall-clock time of a timestamp, `HH:MM:SS`.
+#[cfg(unix)]
 pub(crate) fn clock(ms: i64) -> String {
     let secs = (ms / 1000) as libc::time_t;
     // SAFETY: zeroed tm is a valid out-parameter for localtime_r.
@@ -1756,7 +1771,7 @@ mod tests {
         let real = d.path().join("private/var");
         std::fs::create_dir_all(real.join("vault/sub")).unwrap();
         let var = d.path().join("var");
-        std::os::unix::fs::symlink(&real, &var).unwrap();
+        livesync_engine::platform::testutil::symlink_dir(&real, &var).unwrap();
         let vault = var.join("vault");
         let given = |p: &Path| p.to_str().unwrap().to_string();
         assert_eq!(
@@ -1771,7 +1786,7 @@ mod tests {
             vault_relative(&real.join("vault"), &given(&vault.join("a.md"))).unwrap(),
             "a.md"
         );
-        std::os::unix::fs::symlink(d.path(), real.join("vault/out")).unwrap();
+        livesync_engine::platform::testutil::symlink_dir(d.path(), &real.join("vault/out")).unwrap();
         assert_eq!(vault_relative(&vault, &given(&vault.join("out"))).unwrap(), "out");
         let e = vault_relative(&vault, &given(&var.join("elsewhere.md"))).unwrap_err();
         assert!(e.to_string().contains("outside the vault folder"), "{e}");

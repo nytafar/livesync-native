@@ -36,6 +36,7 @@ impl Machine {
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_lsync"))
             .env_clear()
+            .envs(os_env())
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_STATE_HOME", self.root.join("state"))
@@ -52,7 +53,7 @@ impl Machine {
             self.root.join("config/lsync/lsync.toml"),
             format!(
                 "[account.dev]\nurl = \"http://127.0.0.1:{port}\"\n\n[vault.notes]\naccount = \"dev\"\ndatabase = \"notes\"\nfolder = \"{}\"\n{extra}",
-                self.vault().display()
+                self.vault().display().to_string().replace('\\', "/")
             ),
         )
         .unwrap();
@@ -122,4 +123,17 @@ fn a_plain_folder_is_not_refused() {
         t.contains("transport error") || t.contains("error sending request"),
         "{t}"
     );
+}
+
+/// The variables a Windows process needs whatever else is cleared
+/// (`SystemRoot` for its network stack, the temp folder); none on Unix.
+/// Never `APPDATA` or `LOCALAPPDATA`: tests never reach the real profile.
+fn os_env() -> Vec<(String, String)> {
+    if !cfg!(windows) {
+        return vec![];
+    }
+    ["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+        .collect()
 }

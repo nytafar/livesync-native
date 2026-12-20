@@ -36,6 +36,7 @@ impl Machine {
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lsync"));
         c.env_clear()
+            .envs(os_env())
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_STATE_HOME", self.root.join("state"))
@@ -81,8 +82,15 @@ impl Machine {
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
 
+    /// A vault folder, `/`-separated (Windows takes it so too) so that it
+    /// can go into a TOML "string" as it is.
     fn folder(&self, rel: &str) -> String {
-        self.root.join("vaults").join(rel).display().to_string()
+        self.root
+            .join("vaults")
+            .join(rel)
+            .display()
+            .to_string()
+            .replace('\\', "/")
     }
 
     fn index(&self, state: &Path, node: &str) -> Vec<u8> {
@@ -397,7 +405,7 @@ fn profiles_migrate_on_the_first_run_and_keep_their_index() {
         format!(
             "url = \"https://couch.example.net\"\ndatabase = \"bench\"\nusername = \"me\"\npassword = \"pw-notes\"\nvault = \"{}\"\nstate_dir = \"{}\"\n",
             m.folder("bench"),
-            custom.display()
+            custom.display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();
@@ -540,7 +548,7 @@ fn vault_on_the_command_line_wins_over_lsync_profile() {
     let m = Machine::new();
     std::fs::write(
         m.config_dir().join("lsync.toml"),
-        "[account.home]\nurl = \"https://couch.example.net\"\n\n[vault.a]\naccount = \"home\"\ndatabase = \"a\"\nfolder = \"/srv/a\"\n\n[vault.b]\naccount = \"home\"\ndatabase = \"b\"\nfolder = \"/srv/b\"\n",
+        srv("[account.home]\nurl = \"https://couch.example.net\"\n\n[vault.a]\naccount = \"home\"\ndatabase = \"a\"\nfolder = \"/srv/a\"\n\n[vault.b]\naccount = \"home\"\ndatabase = \"b\"\nfolder = \"/srv/b\"\n"),
     )
     .unwrap();
     m.index(&m.root.join("state/lsync/b"), "node-b");
@@ -551,7 +559,9 @@ fn vault_on_the_command_line_wins_over_lsync_profile() {
     let e = m.fails(&["--vault", "b", "--profile", "a", "status"], None);
     assert!(e.contains("different vaults"), "{e}");
     // A hand-made mistake can still be mended with the commands.
-    let text = m.config().replace("folder = \"/srv/b\"", "folder = \"/srv/a\"");
+    let text = m
+        .config()
+        .replace(&srv("folder = \"/srv/b\""), &srv("folder = \"/srv/a\""));
     std::fs::write(m.config_dir().join("lsync.toml"), text).unwrap();
     assert!(m.fails(&["vault", "ls"], None).contains("use the same folder"));
     m.ok(&["vault", "rm", "b"], None);
@@ -680,7 +690,7 @@ fn removing_every_vault_and_account_leaves_a_usable_file() {
     let m = Machine::new();
     std::fs::write(
         m.config_dir().join("lsync.toml"),
-        "# my notes on this machine\n\n[account.home]\nurl = \"https://couch.example.net\"\n\n[vault.work]\naccount = \"home\"\ndatabase = \"work\"\nfolder = \"/srv/work\"\n",
+        srv("# my notes on this machine\n\n[account.home]\nurl = \"https://couch.example.net\"\n\n[vault.work]\naccount = \"home\"\ndatabase = \"work\"\nfolder = \"/srv/work\"\n"),
     )
     .unwrap();
     m.ok(&["vault", "rm", "work"], None);
@@ -912,4 +922,26 @@ fn a_migrated_default_profile_is_not_run_after_its_vault_is_removed() {
     m.index(&m.root.join("state/lsync/default"), "node-default");
     m.index(&m.root.join("state/lsync/notes"), "node-notes");
     assert_eq!(node_id(&m.ok(&["status", "--json"], None)), "node-notes");
+}
+
+/// The variables a Windows process needs whatever else is cleared
+/// (`SystemRoot` for its network stack, the temp folder); none on Unix.
+/// Never `APPDATA` or `LOCALAPPDATA`: tests never reach the real profile.
+fn os_env() -> Vec<(String, String)> {
+    if !cfg!(windows) {
+        return vec![];
+    }
+    ["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+        .collect()
+}
+
+/// Config text with its `/srv/...` folders absolute here (Windows: `C:/srv`).
+fn srv(text: &str) -> String {
+    if cfg!(windows) {
+        text.replace("\"/srv/", "\"C:/srv/")
+    } else {
+        text.to_string()
+    }
 }

@@ -5,7 +5,10 @@
 //!
 //! The binary manages systemd units on Linux and a LaunchAgent on macOS
 //! (where `--system` is refused), so the unit tests run on Linux and the
-//! LaunchAgent tests on macOS.
+//! LaunchAgent tests on macOS. On Windows it registers a logon task with
+//! the system's own `schtasks.exe` (never one on `PATH`): only what changes
+//! nothing runs here (`--print`, `status`, the refusals); installing for
+//! real is in the unit tests (a recording runner) and the field check.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -27,7 +30,9 @@ impl Machine {
             "[account.dev]\nurl = \"http://127.0.0.1:9\"\nusername = \"u\"\n\n[vault.notes]\naccount = \"dev\"\ndatabase = \"notes\"\nfolder = \"~/Notes\"\n",
         )
         .unwrap();
+        #[cfg(unix)]
         let log = root.join("calls.log");
+        #[cfg(unix)]
         for (prog, answer) in [
             ("systemctl", "enabled"),
             ("loginctl", "no"),
@@ -48,11 +53,15 @@ impl Machine {
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_lsync"));
         c.env_clear()
+            .envs(os_env())
             .env("PATH", self.root.join("bin"))
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("LSYNC_RUNTIME_DIR", self.root.join("run"))
+            // Windows: the profile's folders, in the machine's temp folder.
+            .env("LOCALAPPDATA", self.root.join("local"))
+            .env("APPDATA", self.root.join("roaming"))
             .current_dir(&self.root)
             .args(args);
         c
@@ -70,6 +79,7 @@ impl Machine {
     }
 
     /// The commands run, but the read-only `systemctl show` queries.
+    #[cfg_attr(windows, allow(dead_code))]
     fn calls(&self) -> Vec<String> {
         std::fs::read_to_string(self.root.join("calls.log"))
             .unwrap_or_default()
@@ -382,8 +392,7 @@ fn doctor_reports_the_password_the_folders_and_the_service() {
 
     let secrets = m.root.join("config/lsync/secrets.toml");
     std::fs::write(&secrets, "\"dev\" = \"pw\"\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o600)).unwrap();
+    livesync_engine::platform::testutil::set_private(&secrets);
     std::fs::create_dir_all(m.root.join("home/Notes/a/b")).unwrap();
     let (code, v) = doctor(&m);
     assert_eq!(code, Some(0), "{v:#}");
@@ -394,9 +403,44 @@ fn doctor_reports_the_password_the_folders_and_the_service() {
         assert!(ino[0].1.starts_with("3 folder(s) to watch"), "{ino:?}");
     }
     let svc = find(&v, "service");
-    assert!(svc[0].1.contains("not installed"), "{svc:?}");
+    // Windows asks this machine's Task Scheduler (read-only), where a real
+    // lsync task may be installed.
+    if cfg!(windows) {
+        assert!(svc[0].1.contains("installed"), "{svc:?}");
+    } else {
+        assert!(svc[0].1.contains("not installed"), "{svc:?}");
+    }
 }
 
+#[cfg(windows)]
+#[test]
+fn the_logon_task_is_printed_and_the_system_service_refused() {
+    let m = Machine::new();
+    let text = m.ok(&["service", "install", "--print"]);
+    let text = text.replace("&quot;", "\"");
+    assert!(text.contains("<LogonType>InteractiveToken</LogonType>"), "{text}");
+    assert!(text.contains(" service run --env "), "{text}");
+    assert!(
+        text.contains(&format!("LSYNC_RUNTIME_DIR={}", m.root.join("run").display())),
+        "{text}"
+    );
+    assert!(text.contains("conhost.exe"), "{text}");
+    let out = m.cmd(&["--system", "service", "install", "--print"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("not supported on Windows"),
+        "{err}"
+    );
+    let out = m.cmd(&["service", "install", "--linger", "--print"]).output().unwrap();
+    assert!(!out.status.success());
+    // `service run` is Windows' own; its options are checked.
+    let out = m.cmd(&["service", "run", "--env", "NOEQUALS"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("KEY=VALUE"), "{err}");
+}
+
+// The system service is Unix only (Windows refuses `--system`).
+#[cfg(unix)]
 #[test]
 fn doctor_for_the_system_service_wants_the_folder_and_no_system_trash() {
     let m = Machine::new();
@@ -407,7 +451,7 @@ fn doctor_for_the_system_service_wants_the_folder_and_no_system_trash() {
         etc.join("lsync.toml"),
         format!(
             "[account.dev]\nurl = \"http://127.0.0.1:9\"\n\n[vault.notes]\naccount = \"dev\"\ndatabase = \"notes\"\nfolder = \"{}\"\ntrash = \"system\"\n",
-            folder.display()
+            folder.display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();
@@ -432,6 +476,7 @@ fn doctor_for_the_system_service_wants_the_folder_and_no_system_trash() {
 /// that does not exist yet, as /etc/nologin), and `--system` accounts take
 /// only lsync's own credential names (never `mysql-root`). Both are
 /// refused before the config changes.
+#[cfg(unix)]
 #[test]
 fn a_system_config_edit_never_follows_a_planted_lock_or_names_a_foreign_credential() {
     let m = Machine::new();
@@ -494,4 +539,17 @@ fn a_system_config_edit_never_follows_a_planted_lock_or_names_a_foreign_credenti
         "--no-password",
     ]);
     assert!(ok, "{err}");
+}
+
+/// The variables a Windows process needs whatever else is cleared
+/// (`SystemRoot` for its network stack, the temp folder); none on Unix.
+/// Never `APPDATA` or `LOCALAPPDATA`: tests never reach the real profile.
+fn os_env() -> Vec<(String, String)> {
+    if !cfg!(windows) {
+        return vec![];
+    }
+    ["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+        .collect()
 }
