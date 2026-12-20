@@ -356,7 +356,11 @@ pub fn checks(ctx: &Setup) -> Vec<Check> {
                     st["socket"]["version"].as_str().unwrap_or_default()
                 )
             } else {
-                "no service answers on the control socket".into()
+                if cfg!(windows) {
+                    "no service answers on the control pipe".into()
+                } else {
+                    "no service answers on the control socket".into()
+                }
             };
             out.push(check(level, "service", format!("{what}; {sock}")));
             // The config's group must be the service user's alone: it reads

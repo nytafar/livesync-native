@@ -129,7 +129,8 @@ enum Cmd {
         opts: serve::ServeOpts,
     },
     /// Run `lsync serve` as a service: install, uninstall, status, logs
-    /// (systemd user or, with --system, system service; launchd on macOS)
+    /// (systemd user or, with --system, system service; launchd on macOS;
+    /// a logon task on Windows)
     Service {
         #[command(subcommand)]
         cmd: install::ServiceCmd,
