@@ -252,13 +252,22 @@ impl FileStore {
     /// who can read any file, as root can on Unix).
     #[cfg(windows)]
     fn check_mode(&self) -> Result<(), SecretError> {
-        use livesync_engine::platform::windows::{access_of, account_name};
+        use livesync_engine::platform::windows::{access_of, account_name, current_user};
         let a = access_of(&self.path)
             .map_err(|e| SecretError::Failed(format!("reading the permissions of {}: {e}", self.path.display())))?;
-        let fix = format!(
-            "run `icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:F\"`",
+        // By SID (`*S-1-5-...`), which cmd and PowerShell both pass on as
+        // it is: nothing in it is expanded by either.
+        let me = current_user()
+            .map_err(|e| SecretError::Failed(format!("reading who this user is: {e}")))?
+            .to_string_sid();
+        let mut fix = format!(
+            "run `icacls \"{}\" /inheritance:r /grant:r \"*{me}:F\"",
             self.path.display()
         );
+        for other in &a.others {
+            fix.push_str(&format!(" /remove:g \"*{other}\""));
+        }
+        fix.push('`');
         if !a.owner_is_me {
             return Err(SecretError::Unavailable(format!(
                 "{} belongs to {}, not to this user; {fix}, then `takeown /f` it if needed",
@@ -759,6 +768,42 @@ mod tests {
         assert!(matches!(s.availability(), Availability::Unavailable(_)));
         set_dacl(&path, &format!("D:P(A;;FA;;;{me})"), true).unwrap();
         assert_eq!(s.get("b").unwrap().unwrap().expose(), "two \"quoted\"");
+
+        // The command it gives works as given, in cmd and in PowerShell:
+        // for others granted access directly and through the folder.
+        let dir = path.parent().unwrap();
+        // Typed into each shell as it is: run from a script file, so that
+        // no other quoting comes in between.
+        let shells: [(&str, &str, &[&str]); 2] = [
+            ("cmd", "fix.cmd", &["/d", "/c"]),
+            (
+                "powershell",
+                "fix.ps1",
+                &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"],
+            ),
+        ];
+        for (shell, script, args) in shells {
+            set_dacl(dir, &format!("D:P(A;OICI;FA;;;{me})(A;OICI;FR;;;BU)"), true).unwrap();
+            set_dacl(&path, &format!("D:(A;;FA;;;{me})(A;;FR;;;WD)"), false).unwrap();
+            assert!(!is_owner_only(&path));
+            let e = s.get("b").unwrap_err().to_string();
+            let fix = e.split('`').nth(1).unwrap_or_else(|| panic!("no command in: {e}"));
+            let script = d.path().join(script);
+            std::fs::write(&script, format!("{fix}\r\n")).unwrap();
+            let out = std::process::Command::new(shell)
+                .args(args)
+                .arg(&script)
+                .output()
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{shell} {fix}: {said}");
+            assert!(is_owner_only(&path), "{shell}: still open after {fix}");
+            assert_eq!(s.get("b").unwrap().unwrap().expose(), "two \"quoted\"");
+        }
     }
 
     /// The system service reads root's secrets.toml (0640) through the
