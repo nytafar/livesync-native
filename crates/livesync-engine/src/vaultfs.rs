@@ -1339,6 +1339,21 @@ mod tests {
         let rname = to.file_name().unwrap().to_string_lossy().into_owned();
         fs::remove_file(&to).unwrap();
         let _ = fs::remove_file(to.with_file_name(rname.replacen("$R", "$I", 1)));
+        // The engine's vault path is canonical, so verbatim (`\\?\D:\...`).
+        let canon = fs::canonicalize(&root).unwrap();
+        let trash = Trash::for_vault(TrashMode::System, &canon).unwrap();
+        assert!(!trash.describe().contains(r"\\?\"), "{}", trash.describe());
+        let s = atomic_write(&canon.join(&name), b"synced", 0, &Expect::Absent)
+            .unwrap()
+            .state;
+        let out = trash_if_matches(&canon, &name, &s.hash, &trash).unwrap();
+        let RemoveOutcome::Trashed { to } = out else {
+            panic!("{out:?}")
+        };
+        assert!(!root.join(&name).exists());
+        let rname = to.file_name().unwrap().to_string_lossy().into_owned();
+        fs::remove_file(&to).unwrap();
+        let _ = fs::remove_file(to.with_file_name(rname.replacen("$R", "$I", 1)));
         // An edited file is not touched.
         atomic_write(&root.join("e.md"), b"edited", 0, &Expect::Absent).unwrap();
         let out = trash_if_matches(&root, "e.md", &hash_bytes(b"synced"), &trash).unwrap();

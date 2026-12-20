@@ -50,6 +50,26 @@ pub fn verbatim(p: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// `p` without a verbatim prefix (`\\?\D:\x` is `D:\x`, `\\?\UNC\srv\share`
+/// is `\\srv\share`), for the shell, which takes no verbatim path, and for
+/// messages. Other paths are returned as they are.
+pub fn unverbatim(p: &Path) -> PathBuf {
+    match p.components().next() {
+        Some(Component::Prefix(pre)) => match pre.kind() {
+            Prefix::VerbatimDisk(_) => {
+                let s = p.as_os_str().to_string_lossy();
+                PathBuf::from(&s[4..])
+            }
+            Prefix::VerbatimUNC(..) => {
+                let s = p.as_os_str().to_string_lossy();
+                PathBuf::from(format!(r"\\{}", &s[8..]))
+            }
+            _ => p.to_path_buf(),
+        },
+        _ => p.to_path_buf(),
+    }
+}
+
 fn last_error() -> io::Error {
     io::Error::last_os_error()
 }
@@ -300,7 +320,7 @@ pub fn volume_root(p: &Path) -> io::Result<PathBuf> {
         return Err(last_error());
     }
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])))
+    Ok(unverbatim(&PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))))
 }
 
 /// Whether the folder `vault` has a Recycle Bin that keeps what is put in
@@ -322,11 +342,12 @@ pub fn recycle_bin_for(vault: &Path) -> Result<PathBuf, String> {
 }
 
 /// Put `path` in the Recycle Bin (`SHFileOperationW` with
-/// `FOF_ALLOWUNDO`, no UI). The shell cannot take a verbatim or overlong
-/// path: such a file fails with an error, and is left in place.
+/// `FOF_ALLOWUNDO`, no UI). The shell takes no verbatim path, so `path` is
+/// given without its `\\?\` prefix; it cannot take an overlong one at all:
+/// such a file fails with an error, and is left in place.
 pub fn recycle(path: &Path) -> io::Result<()> {
     use windows_sys::Win32::UI::Shell as Sh;
-    let abs = std::path::absolute(path)?;
+    let abs = unverbatim(&std::path::absolute(path)?);
     // Double NUL terminated.
     let mut from: Vec<u16> = abs.as_os_str().encode_wide().collect();
     from.extend([0, 0]);
@@ -723,6 +744,23 @@ pub fn account_name(sid: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The engine hands the trash its canonical vault path, which is
+    /// verbatim (`\\?\D:\...`): the drive must be found from that too.
+    #[test]
+    fn the_recycle_bin_is_found_from_a_verbatim_path() {
+        let d = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let canon = std::fs::canonicalize(d.path()).unwrap();
+        assert!(canon.to_string_lossy().starts_with(r"\\?\"), "{}", canon.display());
+        let plain = recycle_bin_for(d.path()).unwrap();
+        let from_canon = recycle_bin_for(&canon).unwrap();
+        assert_eq!(from_canon, plain);
+        assert!(
+            !from_canon.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            from_canon.display()
+        );
+    }
+
     #[test]
     fn verbatim_paths() {
         let v = verbatim(Path::new(r"C:\a\b")).unwrap();
@@ -731,6 +769,12 @@ mod tests {
         assert_eq!(v, PathBuf::from(r"\\?\UNC\srv\share\x"));
         let v = verbatim(Path::new(r"\\?\D:\x")).unwrap();
         assert_eq!(v, PathBuf::from(r"\\?\D:\x"));
+        assert_eq!(unverbatim(Path::new(r"\\?\D:\x\y")), PathBuf::from(r"D:\x\y"));
+        assert_eq!(
+            unverbatim(Path::new(r"\\?\UNC\srv\share\x")),
+            PathBuf::from(r"\\srv\share\x")
+        );
+        assert_eq!(unverbatim(Path::new(r"C:\a")), PathBuf::from(r"C:\a"));
     }
 
     #[test]
