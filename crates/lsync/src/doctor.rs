@@ -437,16 +437,12 @@ mod tests {
         let f = d.path().join("file");
         std::fs::write(&f, "x").unwrap();
         assert_eq!(folder_access(&f, false).level, Level::Error);
-        // Root reads everything; the mode check means nothing then.
-        #[cfg(unix)]
-        let root = unsafe { libc::geteuid() } == 0;
-        #[cfg(not(unix))]
-        let root = false;
-        if !root {
-            use livesync_engine::platform::testutil;
-            let ro = d.path().join("ro");
-            std::fs::create_dir(&ro).unwrap();
-            testutil::set_read_only(&ro);
+        // Root writes everywhere, and so may an administrator (CI runners):
+        // the check is skipped then (`testutil::make_read_only`).
+        use livesync_engine::platform::testutil;
+        let ro = d.path().join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        if testutil::make_read_only(&ro) {
             let c = folder_access(&ro, false);
             testutil::set_normal(&ro);
             assert_eq!(c.level, Level::Error, "{}", c.message);

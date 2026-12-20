@@ -334,7 +334,8 @@ async fn an_unreadable_dot_folder_refuses_by_name_without_blaming_the_plugin() {
     if cfg!(windows) {
         std::fs::create_dir_all(s.join("plugins/obsidian-livesync")).unwrap();
     }
-    livesync_engine::platform::testutil::set_unreadable(&s);
+    use livesync_engine::platform::testutil;
+    testutil::set_unreadable(&s);
     // Root reads anything, and so does an administrator whose backup
     // privilege is on (CI runners) when looking a path up: the check is moot
     // there. The guard looks up the plugin folder, so that decides.
@@ -342,11 +343,18 @@ async fn an_unreadable_dot_folder_refuses_by_name_without_blaming_the_plugin() {
         std::fs::metadata(s.join("plugins/obsidian-livesync")),
         Err(e) if e.kind() != std::io::ErrorKind::NotFound
     );
-    let r = env.engine_with(|_| {}).sync_once().await.map(|_| ());
-    livesync_engine::platform::testutil::set_normal(&s);
     if !blocked {
+        testutil::set_normal(&s);
+    }
+    let why = format!(
+        "this user can still look into {} after set_unreadable (root, or an administrator with backup privilege)",
+        s.display()
+    );
+    if !testutil::precondition(testutil::REQUIRE_DENY, blocked, &why) {
         return;
     }
+    let r = env.engine_with(|_| {}).sync_once().await.map(|_| ());
+    testutil::set_normal(&s);
     match r {
         Err(EngineError::Refused(e @ Refusal::PluginUnchecked { .. })) => {
             let msg = e.to_string();

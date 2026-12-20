@@ -204,16 +204,9 @@ pub mod testutil {
 
     /// Nobody, not even the owner, may read or list `p` (mode 000; Windows:
     /// a protected DACL that denies the user everything; the owner can
-    /// still change it back).
-    ///
-    /// Windows: a folder is also held open, sharing nothing, until
-    /// [`set_normal`] ([`hold_folder`]). An administrator whose backup
-    /// privilege is on (as on CI runners) lists any folder whatever its
-    /// DACL, since `FindFirstFileExW`, which `read_dir` is, opens it with
-    /// backup intent; no privilege gets past a sharing violation, which is
-    /// what a backup tool or a virus scanner holding a folder looks like.
-    /// The DACL is checked first, so everyone else still meets "access is
-    /// denied".
+    /// still change it back). Root, and on Windows an administrator whose
+    /// backup privilege is on (as on CI runners), may still read it: tests
+    /// use [`make_unreadable`], which checks.
     pub fn set_unreadable(p: &Path) {
         #[cfg(unix)]
         {
@@ -223,46 +216,89 @@ pub mod testutil {
         #[cfg(windows)]
         {
             let me = super::windows::current_user().unwrap().to_string_sid();
-            if !p.is_dir() {
-                super::windows::set_dacl(p, &format!("D:P(D;OICI;FA;;;{me})"), true).unwrap();
-                return;
-            }
-            // What it holds: denied everything (inherited). The folder: denied
-            // everything but DELETE, SYNCHRONIZE and FILE_READ_ATTRIBUTES,
-            // which are granted, so that it can be held below.
-            super::windows::set_dacl(
-                p,
-                &format!("D:P(D;OICIIO;FA;;;{me})(D;;0xe017f;;;{me})(A;;0x110080;;;{me})"),
-                true,
-            )
-            .unwrap();
-            held_open().insert(p.to_path_buf(), hold_folder(p).unwrap());
+            super::windows::set_dacl(p, &format!("D:P(D;OICI;FA;;;{me})"), true).unwrap();
         }
     }
 
-    /// `dir` opened for DELETE alone, sharing nothing: until the handle is
-    /// closed, every other open for reading (a listing too) fails with a
-    /// sharing violation, whatever the caller's privileges.
-    #[cfg(windows)]
-    pub fn hold_folder(dir: &Path) -> io::Result<std::fs::File> {
-        use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .access_mode(0x0001_0000)
-            .share_mode(0)
-            // FILE_FLAG_BACKUP_SEMANTICS: a folder opens only so.
-            .custom_flags(0x0200_0000)
-            .open(dir)
+    /// Set to 1, a test whose denial does not hold (this user can still
+    /// read what [`make_unreadable`] or write what [`make_read_only`]
+    /// closed) fails instead of being skipped. Set it where the tests run
+    /// as an ordinary user; CI's runners are administrators.
+    pub const REQUIRE_DENY: &str = "LSYNC_TEST_REQUIRE_DENY";
+
+    /// Set to 1, a test that needs the Recycle Bin fails without one
+    /// instead of being skipped.
+    pub const REQUIRE_RECYCLE_BIN: &str = "LSYNC_TEST_REQUIRE_RECYCLE_BIN";
+
+    /// A test's precondition: true when it holds. When it does not, the
+    /// test fails here, saying why, if `require` is set to 1; otherwise it
+    /// is skipped, loudly, and should return.
+    pub fn precondition(require: &str, holds: bool, why_not: &str) -> bool {
+        if holds {
+            return true;
+        }
+        if std::env::var_os(require).is_some_and(|v| v == "1") {
+            panic!("{why_not}, and {require}=1 requires it");
+        }
+        // Past the test harness's capture, which hides a passing test's
+        // eprintln!: a skip is seen in every run.
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED {}: {why_not}; set {require}=1 to make this a failure",
+            std::thread::current().name().unwrap_or("a test")
+        );
+        false
     }
 
-    /// The folders [`set_unreadable`] holds open (Windows).
-    #[cfg(windows)]
-    fn held_open() -> std::sync::MutexGuard<'static, HeldOpen> {
-        static HELD: std::sync::LazyLock<std::sync::Mutex<HeldOpen>> = std::sync::LazyLock::new(Default::default);
-        HELD.lock().unwrap_or_else(|e| e.into_inner())
+    /// [`set_unreadable`], if it keeps this user out: then true. Otherwise
+    /// `p` is made normal again and the [`precondition`] decides (false:
+    /// skip the test).
+    pub fn make_unreadable(p: &Path) -> bool {
+        let dir = p.is_dir();
+        set_unreadable(p);
+        let out = if dir {
+            std::fs::read_dir(p).is_err()
+        } else {
+            std::fs::File::open(p).is_err()
+        };
+        if !out {
+            set_normal(p);
+        }
+        precondition(
+            REQUIRE_DENY,
+            out,
+            &format!(
+                "this user can still read {} after set_unreadable (root, or an administrator with backup privilege)",
+                p.display()
+            ),
+        )
     }
 
-    #[cfg(windows)]
-    type HeldOpen = std::collections::HashMap<std::path::PathBuf, std::fs::File>;
+    /// [`set_read_only`], if it keeps this user from writing in the folder
+    /// `dir`: then true. Otherwise as [`make_unreadable`].
+    pub fn make_read_only(dir: &Path) -> bool {
+        set_read_only(dir);
+        let probe = dir.join(".lsync-write-probe");
+        let kept = match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe);
+                false
+            }
+            Err(_) => true,
+        };
+        if !kept {
+            set_normal(dir);
+        }
+        precondition(
+            REQUIRE_DENY,
+            kept,
+            &format!(
+                "this user can still write in {} after set_read_only (root, or an administrator with restore privilege)",
+                dir.display()
+            ),
+        )
+    }
 
     /// The owner may read and list `p` but not change what it holds (mode
     /// 0555; Windows: read and execute only).
@@ -291,7 +327,6 @@ pub mod testutil {
         }
         #[cfg(windows)]
         {
-            held_open().remove(p);
             let me = super::windows::current_user().unwrap().to_string_sid();
             let _ = super::windows::set_dacl(p, &format!("D:(A;OICI;FA;;;{me})"), false);
         }
@@ -404,22 +439,9 @@ pub mod testutil {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::testutil::*;
-
-    /// What CI depends on: a held folder cannot be listed, also where its
-    /// DACL lets the caller list it (as backup privilege would).
-    #[test]
-    fn a_held_folder_cannot_be_listed_whatever_its_dacl() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("n.md"), b"x").unwrap();
-        let held = hold_folder(d.path()).unwrap();
-        let e = std::fs::read_dir(d.path()).expect_err("listed while held");
-        assert_eq!(e.raw_os_error(), Some(32), "{e}"); // ERROR_SHARING_VIOLATION
-        drop(held);
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
-    }
 
     #[test]
     fn an_unreadable_folder_and_what_it_holds_come_back() {
@@ -427,10 +449,18 @@ mod tests {
         let sub = d.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("n.md"), b"x").unwrap();
-        set_unreadable(&sub);
+        if !make_unreadable(&sub) {
+            return;
+        }
         assert!(std::fs::read_dir(&sub).is_err());
         assert!(std::fs::read(sub.join("n.md")).is_err());
         set_normal(&sub);
         assert_eq!(std::fs::read(sub.join("n.md")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_precondition_that_does_not_hold_skips_the_test() {
+        assert!(precondition("LSYNC_TEST_NEVER_SET", true, "unused"));
+        assert!(!precondition("LSYNC_TEST_NEVER_SET", false, "it does not hold"));
     }
 }

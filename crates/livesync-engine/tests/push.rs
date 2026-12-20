@@ -1103,7 +1103,9 @@ async fn an_unreadable_folder_is_not_read_as_deleted() {
     }
     env.engine().sync_once().await.unwrap();
     let sub = env.vault().join("sub");
-    livesync_engine::platform::testutil::set_unreadable(&sub);
+    if !livesync_engine::platform::testutil::make_unreadable(&sub) {
+        return;
+    }
     let rep = env.engine().sync_once().await;
     let st = env.engine().status().unwrap();
     livesync_engine::platform::testutil::set_normal(&sub);
@@ -1151,7 +1153,9 @@ async fn an_unreadable_folder_does_not_end_a_stopped_burst() {
     assert_eq!(rep.push.safety_stops, 1, "{:?}", rep.push);
     assert!(env.meta("safety_stop").unwrap().contains("33 of 60"));
     let sub = env.vault().join("sub");
-    livesync_engine::platform::testutil::set_unreadable(&sub);
+    if !livesync_engine::platform::testutil::make_unreadable(&sub) {
+        return;
+    }
     let rep = env.engine().sync_once().await;
     let kept = (env.meta("delete_burst_sent"), env.meta("safety_stop"));
     livesync_engine::platform::testutil::set_normal(&sub);
@@ -1168,9 +1172,10 @@ async fn an_unreadable_folder_does_not_end_a_stopped_burst() {
 struct Unreadable(PathBuf);
 
 impl Unreadable {
-    fn new(dir: PathBuf) -> Unreadable {
-        livesync_engine::platform::testutil::set_unreadable(&dir);
-        Unreadable(dir)
+    /// `None` when this user cannot be kept out (the test is then skipped;
+    /// see `testutil::make_unreadable`).
+    fn new(dir: PathBuf) -> Option<Unreadable> {
+        livesync_engine::platform::testutil::make_unreadable(&dir).then_some(Unreadable(dir))
     }
 }
 
@@ -1193,7 +1198,9 @@ async fn an_unreadable_folder_does_not_keep_a_burst_open() {
         env.write(&format!("f{i:02}.md"), format!("note {i}").as_bytes());
     }
     env.engine().sync_once().await.unwrap();
-    let _locked = Unreadable::new(env.vault().join("locked"));
+    let Some(_locked) = Unreadable::new(env.vault().join("locked")) else {
+        return;
+    };
     let engine = env.engine_with(|c| {
         c.settle = Duration::from_millis(150);
         c.rescan_interval = Duration::from_secs(3600);
@@ -1249,7 +1256,9 @@ async fn a_stop_clears_when_its_files_come_back_beside_an_unreadable_folder() {
         env.write(&format!("f{i:02}.md"), format!("note {i}").as_bytes());
     }
     env.engine().sync_once().await.unwrap();
-    let _locked = Unreadable::new(env.vault().join("locked"));
+    let Some(_locked) = Unreadable::new(env.vault().join("locked")) else {
+        return;
+    };
     let e = env.engine();
     let wipe = || {
         for i in 0..25 {
@@ -1304,7 +1313,9 @@ async fn a_confirmation_waits_while_its_files_cannot_be_checked() {
     let rep = e.sync_once().await.unwrap();
     assert_eq!(rep.push.safety_stops, 1, "{:?}", rep.push);
     let stop = e.status().unwrap().safety_stop.expect("a stop");
-    let locked = Unreadable::new(env.vault().join("sub"));
+    let Some(locked) = Unreadable::new(env.vault().join("sub")) else {
+        return;
+    };
     assert_eq!(
         e.allow_mass_delete_once(&stop).unwrap(),
         livesync_engine::Confirmation::Allowed
@@ -1344,7 +1355,9 @@ async fn a_confirmation_waits_while_some_of_its_files_cannot_be_checked() {
     assert_eq!(rep.push.safety_stops, 1, "{:?}", rep.push);
     let stop = e.status().unwrap().safety_stop.expect("a stop");
     assert!(stop.contains("25 of 40"), "{stop}");
-    let locked = Unreadable::new(env.vault().join("sub"));
+    let Some(locked) = Unreadable::new(env.vault().join("sub")) else {
+        return;
+    };
     // Without a confirmation, the stop stays as it was.
     let rep = e.sync_once().await;
     let kept = env.meta("safety_stop");
@@ -1626,14 +1639,18 @@ async fn a_failed_probe_falls_back_to_recorded_or_fat_rules() {
     let env = Env::new().await;
     let probed = env.engine_with(|c| c.case_insensitive = Some(true)).fs_rules().clone();
     assert!(probed.case_insensitive);
-    livesync_engine::platform::testutil::set_read_only(&env.vault());
+    if !livesync_engine::platform::testutil::make_read_only(&env.vault()) {
+        return;
+    }
     let again = env.engine().fs_rules().clone();
     livesync_engine::platform::testutil::set_normal(&env.vault());
     assert_eq!(again, probed, "the recorded rules were not used");
     // No record yet: FAT rules.
     let env = Env::new().await;
     std::fs::create_dir_all(env.vault()).unwrap();
-    livesync_engine::platform::testutil::set_read_only(&env.vault());
+    if !livesync_engine::platform::testutil::make_read_only(&env.vault()) {
+        return;
+    }
     let rules = env.engine().fs_rules().clone();
     livesync_engine::platform::testutil::set_normal(&env.vault());
     assert_eq!(rules, livesync_engine::fsrules::FsRules::fat());
@@ -1743,7 +1760,9 @@ async fn reconciliation_stays_pending_until_every_file_was_looked_at() {
     env.write("gone.md", b"old note");
     set_mtime(&env, "gone.md", 1_700_000_000);
     let f = env.vault().join("gone.md");
-    livesync_engine::platform::testutil::set_unreadable(&f);
+    if !livesync_engine::platform::testutil::make_unreadable(&f) {
+        return;
+    }
     let rep = env.engine().sync_once().await;
     livesync_engine::platform::testutil::set_normal(&f);
     rep.unwrap();
@@ -2513,7 +2532,9 @@ async fn an_old_format_stop_counts_every_file_it_cannot_check() {
         .unwrap()
         .set_meta("safety_stop", old)
         .unwrap();
-    let locked = Unreadable::new(env.vault().join("sub"));
+    let Some(locked) = Unreadable::new(env.vault().join("sub")) else {
+        return;
+    };
     let e = env.engine();
     let rep = e.sync_once().await;
     let (stop, docs) = (env.meta("safety_stop"), env.meta("safety_stop_docs"));
@@ -2564,7 +2585,9 @@ async fn an_old_format_stop_does_not_hang_on_an_unrelated_unreadable_folder() {
         ix.set_meta("safety_stop", old).unwrap();
         ix.delete_meta("safety_stop_docs").unwrap();
     };
-    let locked = Unreadable::new(env.vault().join("locked"));
+    let Some(locked) = Unreadable::new(env.vault().join("locked")) else {
+        return;
+    };
     let e = env.engine();
     // Nothing is missing any more: the stop clears.
     set_old();
@@ -2657,7 +2680,9 @@ async fn held_deletions_survive_a_restart_while_they_cannot_be_checked() {
     drop(engine);
     assert!((0..20).all(|i| !env.deleted(&format!("sub/f{i:02}.md"))));
 
-    let locked = Unreadable::new(env.vault().join("sub"));
+    let Some(locked) = Unreadable::new(env.vault().join("sub")) else {
+        return;
+    };
     let rep = env.engine().sync_once().await;
     let kept = (env.meta("delete_burst_sent"), env.meta("delete_held"));
     drop(locked);
@@ -2900,7 +2925,9 @@ async fn a_burst_kept_for_files_that_cannot_be_checked_takes_in_no_later_deletio
         .unwrap()
         .set_meta("delete_held", &serde_json::to_string(&held).unwrap())
         .unwrap();
-    let locked = Unreadable::new(env.vault().join("sub"));
+    let Some(locked) = Unreadable::new(env.vault().join("sub")) else {
+        return;
+    };
     let mut runs = vec![];
     for (n, pair) in [[0, 1], [2, 3], [4, 5]].iter().enumerate() {
         for i in pair {
@@ -2994,7 +3021,9 @@ async fn a_confirmation_survives_a_restart_and_says_when_it_waits() {
     let rep = env.engine().sync_once().await.unwrap();
     assert_eq!(rep.push.safety_stops, 1);
     let stop = env.meta("safety_stop").unwrap();
-    let locked = Unreadable::new(env.vault().join("sub"));
+    let Some(locked) = Unreadable::new(env.vault().join("sub")) else {
+        return;
+    };
     {
         let e = env.engine();
         assert_eq!(

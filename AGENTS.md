@@ -14,6 +14,8 @@ cargo test
 
 On Windows, clone with `core.autocrlf` off (`git clone -c core.autocrlf=false ...`): the golden vectors and fixtures are compared byte for byte. The gate is the same there; tests of what Windows does not have (the system service, the shell installer, systemd's notification socket) are `cfg(unix)`, each with the reason, and Windows has its own twins (the named pipe, the logon task).
 
+Some tests need what only an ordinary user meets: a folder or file this user is kept out of (`testutil::make_unreadable`, `make_read_only`), and a Recycle Bin that keeps what the shell sends it. Root, and an administrator whose backup and restore privileges are on (GitHub's Windows runners), get past the denials, so each such test first checks that its denial holds. When it does not, the test prints `SKIPPED <test>: <why>` past the harness's capture and passes, unless `LSYNC_TEST_REQUIRE_DENY=1` (or `LSYNC_TEST_REQUIRE_RECYCLE_BIN=1` for the Recycle Bin) is set: then it fails with that reason. Set both when you run the gate as an ordinary user, so those tests run; CI sets neither.
+
 `cargo test` needs no network or database. The engine tests run against an in-process mock CouchDB with revision trees (`crates/livesync-engine/tests/common`). The golden tests read `fixtures/golden/*.json`, including the splitter vectors.
 
 ## Golden vectors

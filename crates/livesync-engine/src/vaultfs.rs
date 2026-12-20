@@ -1382,13 +1382,10 @@ mod tests {
             .unwrap_or_else(std::env::temp_dir);
         let d = tempfile::tempdir_in(base).unwrap();
         let root = d.path().join("vault");
-        let trash = match Trash::for_vault(TrashMode::System, root.parent().unwrap()) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("skipped: no Recycle Bin for the test folder: {e}");
-                return;
-            }
-        };
+        if !recycle_bin_works(d.path()) {
+            return;
+        }
+        let trash = Trash::for_vault(TrashMode::System, d.path()).unwrap();
         let name = format!("lsync-recycle-test-{:08x}.md", rand::random::<u32>());
         let s = atomic_write(&root.join(&name), b"synced", 0, &Expect::Absent)
             .unwrap()
@@ -1508,8 +1505,7 @@ mod tests {
         // A long name, so that a volume that makes 8.3 names gives it one.
         let long = d.path().join("lsync-race-long-folder-name");
         fs::create_dir(&long).unwrap();
-        if Trash::for_vault(TrashMode::System, &long).is_err() {
-            eprintln!("skipped: no Recycle Bin for the test folder");
+        if !recycle_bin_works(&long) {
             return;
         }
         race_the_recycle_bin(&long);
@@ -1519,6 +1515,38 @@ mod tests {
             Some(short) if short != long => race_the_recycle_bin(&short),
             _ => eprintln!("no 8.3 name on this volume; the short-path case is not run"),
         }
+    }
+
+    /// The precondition of the Recycle Bin tests: a file in `dir` goes to
+    /// the Recycle Bin (the probe is emptied from it again).
+    #[cfg(windows)]
+    fn recycle_bin_works(dir: &Path) -> bool {
+        use crate::platform::testutil::{precondition, REQUIRE_RECYCLE_BIN};
+        use crate::platform::windows as w;
+        let why_not = match Trash::for_vault(TrashMode::System, dir) {
+            Err(e) => Some(e),
+            Ok(_) => {
+                let probe = dir.join(format!("lsync-bin-probe-{:08x}.md", rand::random::<u32>()));
+                fs::write(&probe, b"probe").unwrap();
+                let f = File::open(&probe).unwrap();
+                let since = std::time::SystemTime::now();
+                let moved = w::recycle(&probe);
+                let landed = w::final_path(&f).is_some_and(|p| in_recycle_bin(&p));
+                for r in w::recycled_since(&probe, since).unwrap_or_default() {
+                    let _ = fs::remove_file(&r.file);
+                    let _ = fs::remove_file(&r.record);
+                }
+                drop(f);
+                let _ = fs::remove_file(&probe);
+                match (moved, landed) {
+                    (_, true) => None,
+                    (Err(e), false) => Some(format!("the shell could not recycle a probe ({e})")),
+                    (Ok(()), false) => Some("the shell did not put a probe in the Recycle Bin".into()),
+                }
+            }
+        };
+        let why_not = why_not.map(|w| format!("no usable Recycle Bin for {}: {w}", dir.display()));
+        precondition(REQUIRE_RECYCLE_BIN, why_not.is_none(), why_not.as_deref().unwrap_or(""))
     }
 
     #[cfg(windows)]
