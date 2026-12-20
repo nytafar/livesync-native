@@ -24,7 +24,9 @@
 //! At sign-out Windows ends both (the engine's locks die with the
 //! process); at the next sign-in the task starts them again.
 
-use crate::unit::RESTART_SECS;
+/// How long the supervisor waits before it starts `lsync serve` again after
+/// a failure, as `RestartSec=10` and `ThrottleInterval` do elsewhere.
+pub const RESTART_SECS: u64 = 10;
 use anyhow::{anyhow, Context, Result};
 use livesync_engine::platform::windows::{current_user, local_timestamp, named_mutex, wide, NamedMutexError};
 use std::io::Write;

@@ -14,9 +14,6 @@ pub const LAUNCHD_LABEL: &str = "no.nyta.lsync";
 /// The Windows logon task (`schtasks /TN lsync`), in the root folder of
 /// Task Scheduler (a user may not make folders there without admin).
 pub const TASK_NAME: &str = "lsync";
-/// How long the Windows supervisor waits before it starts `lsync serve`
-/// again after a failure, as `RestartSec=10` and `ThrottleInterval` do.
-pub const RESTART_SECS: u64 = 10;
 /// The first line of every file lsync writes, so it only ever replaces or
 /// removes its own.
 pub const MARKER: &str = "Written by `lsync service install`";

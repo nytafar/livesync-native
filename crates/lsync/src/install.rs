@@ -2286,6 +2286,9 @@ mod tests {
             env: vec![("XDG_STATE_HOME".into(), "/data/state".into())],
             ask_socket: false,
             group_sharers: |_, _| vec![],
+            sid: String::new(),
+            stop_supervisor: no_supervisor,
+            supervisor_running: no_supervisor,
         }
     }
 
