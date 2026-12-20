@@ -108,6 +108,9 @@ jobs:
       LSYNC_RELEASE_VERSION: ${{ needs.version.outputs.version }}
       TARGET: ${{ matrix.target }}
     steps:
+      - name: No line-ending conversion
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
       - name: Rust toolchain
         if: matrix.via != 'ndk'
