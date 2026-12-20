@@ -21,8 +21,11 @@
 //! - `lsync serve` runs in a job object that ends with the supervisor, so
 //!   ending the task (`schtasks /End`) never leaves it running alone.
 //!
-//! At sign-out Windows ends both (the engine's locks die with the
-//! process); at the next sign-in the task starts them again.
+//! At sign-out and shutdown both stop as on a stop request, through
+//! [`on_session_end`]: Windows tells windows, not consoles, once a program
+//! has loaded user32 (lsync has, for the Recycle Bin). Windows ends them
+//! when that takes too long, and the engine's locks die with the process
+//! as after a crash; at the next sign-in the task starts them again.
 
 /// How long the supervisor waits before it starts `lsync serve` again after
 /// a failure, as `RestartSec=10` and `ThrottleInterval` do elsewhere.
@@ -129,6 +132,140 @@ unsafe extern "system" fn on_console(kind: u32) -> i32 {
         }
     }
     1
+}
+
+/// How long a session's end waits for lsync to stop: Windows shows the
+/// programs that hold it up after about 5 s.
+const SESSION_END_WAIT: Duration = Duration::from_secs(4);
+
+/// What [`on_session_end`] runs, and how it tells that the stop is done.
+type SessionEnd = (fn(), fn() -> bool);
+static SESSION_END: std::sync::OnceLock<SessionEnd> = std::sync::OnceLock::new();
+
+/// At sign-out and shutdown, call `stop`, and hold the session's end until
+/// `done` (at most [`SESSION_END_WAIT`]). A console program that has
+/// loaded user32 or gdi32 gets no `CTRL_LOGOFF_EVENT` or
+/// `CTRL_SHUTDOWN_EVENT` (SetConsoleCtrlHandler's documentation), and
+/// lsync loads them with shell32. Top-level windows get
+/// `WM_QUERYENDSESSION` and `WM_ENDSESSION` instead, so a hidden one, on a
+/// thread of its own, listens (a message-only window would not: it gets no
+/// broadcasts). Once per process; returns the window.
+pub fn on_session_end(stop: fn(), done: fn() -> bool) -> Result<isize> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging as W;
+    if SESSION_END.set((stop, done)).is_err() {
+        return Err(anyhow!("the session's end is already watched"));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let class = wide("lsync-session-end");
+        // SAFETY: this program's own module handle.
+        let module = unsafe { GetModuleHandleW(null()) };
+        let wc = W::WNDCLASSW {
+            lpfnWndProc: Some(session_proc),
+            hInstance: module,
+            lpszClassName: class.as_ptr(),
+            // SAFETY: an all-zero WNDCLASSW is valid; the rest is set above.
+            ..unsafe { std::mem::zeroed() }
+        };
+        // SAFETY: `wc` and the class name outlive the window (this thread).
+        unsafe { W::RegisterClassW(&wc) };
+        // Hidden (never shown), top-level, no parent.
+        let hwnd = unsafe {
+            W::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                module,
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            let _ = tx.send(Err(std::io::Error::last_os_error()));
+            return;
+        }
+        let _ = tx.send(Ok(hwnd as isize));
+        // SAFETY: a plain message loop on the window's own thread.
+        let mut msg: W::MSG = unsafe { std::mem::zeroed() };
+        while unsafe { W::GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+            unsafe {
+                W::TranslateMessage(&msg);
+                W::DispatchMessageW(&msg);
+            }
+        }
+    });
+    rx.recv()
+        .map_err(|_| anyhow!("the session's window thread ended"))?
+        .context("the window that hears the session's end")
+}
+
+unsafe extern "system" fn session_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging as W;
+    match msg {
+        // lsync never holds the session up.
+        W::WM_QUERYENDSESSION => 1,
+        W::WM_ENDSESSION => {
+            if wparam != 0 {
+                if let Some((stop, done)) = SESSION_END.get() {
+                    stop();
+                    let end = Instant::now() + SESSION_END_WAIT;
+                    while !done() && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+            0
+        }
+        // SAFETY: the arguments as Windows gave them.
+        _ => unsafe { W::DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// The supervisor's stop at a session's end: as a stop request.
+fn supervisor_stop() {
+    let ev = STOP.load(Ordering::SeqCst);
+    if !ev.is_null() {
+        // SAFETY: the supervisor's own event, alive while it runs.
+        unsafe { T::SetEvent(ev) };
+    }
+}
+
+fn supervisor_done() -> bool {
+    DONE.load(Ordering::SeqCst)
+}
+
+/// `lsync serve`'s stop at a session's end: its own stop event, which it
+/// waits on as on a stop request.
+pub fn serve_stop() {
+    let name = livesync_engine::platform::windows::stop_event_name(std::process::id());
+    let w = wide(&name);
+    // SAFETY: a valid name; the handle is closed below.
+    let h = unsafe { T::OpenEventW(T::EVENT_MODIFY_STATE, 0, w.as_ptr()) };
+    if !h.is_null() {
+        unsafe {
+            T::SetEvent(h);
+            F::CloseHandle(h);
+        }
+    }
+}
+
+/// Set once `lsync serve` has stopped, for [`on_session_end`].
+pub static SERVE_DONE: AtomicBool = AtomicBool::new(false);
+
+pub fn serve_done() -> bool {
+    SERVE_DONE.load(Ordering::SeqCst)
 }
 
 /// A line in the log, with the time in UTC as `lsync serve`'s own lines
@@ -290,6 +427,12 @@ pub fn supervise(global: &[String], env: &[(String, String)]) -> Result<u8> {
     STOP.store(stop.as_raw_handle(), Ordering::SeqCst);
     // SAFETY: a handler with the right signature, for the process's life.
     unsafe { C::SetConsoleCtrlHandler(Some(on_console), 1) };
+    if let Err(e) = on_session_end(supervisor_stop, supervisor_done) {
+        note(
+            &log,
+            &format!("sign-out and shutdown will end lsync without a clean stop: {e:#}"),
+        );
+    }
     let job = job()?;
     let mut args: Vec<String> = global.to_vec();
     args.push("serve".into());
@@ -373,6 +516,51 @@ pub fn show_log(log: &Path, lines: usize, follow: bool) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static ENDED: AtomicBool = AtomicBool::new(false);
+    static FINISHED: AtomicBool = AtomicBool::new(false);
+
+    fn test_stop() {
+        ENDED.store(true, Ordering::SeqCst);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            FINISHED.store(true, Ordering::SeqCst);
+        });
+    }
+
+    fn test_done() -> bool {
+        FINISHED.load(Ordering::SeqCst)
+    }
+
+    /// The hidden window: a session that is only asked about, or whose end
+    /// is called off, changes nothing; at its end, lsync is stopped and the
+    /// end waits until it has.
+    #[test]
+    fn sign_out_and_shutdown_stop_lsync_and_wait_for_it() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as W;
+        let hwnd = on_session_end(test_stop, test_done).unwrap() as windows_sys::Win32::Foundation::HWND;
+        assert!(on_session_end(test_stop, test_done).is_err(), "once per process");
+        // SAFETY: our own window, alive on its thread.
+        unsafe {
+            assert_eq!(W::IsWindowVisible(hwnd), 0);
+            assert!(W::GetParent(hwnd).is_null(), "top-level, or it hears no session end");
+            assert_eq!(
+                W::SendMessageW(hwnd, W::WM_QUERYENDSESSION, 0, W::ENDSESSION_LOGOFF as isize),
+                1
+            );
+            W::SendMessageW(hwnd, W::WM_ENDSESSION, 0, W::ENDSESSION_LOGOFF as isize);
+        }
+        assert!(!ENDED.load(Ordering::SeqCst), "an end called off stops nothing");
+        let t = Instant::now();
+        // SAFETY: as above.
+        unsafe { W::SendMessageW(hwnd, W::WM_ENDSESSION, 1, W::ENDSESSION_LOGOFF as isize) };
+        assert!(ENDED.load(Ordering::SeqCst));
+        assert!(
+            FINISHED.load(Ordering::SeqCst),
+            "the session ended before lsync stopped"
+        );
+        assert!(t.elapsed() < SESSION_END_WAIT);
+    }
 
     #[test]
     fn the_supervisor_logs_in_utc_as_serve_does() {

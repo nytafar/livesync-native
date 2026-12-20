@@ -7,11 +7,13 @@
 //!
 //! Windows has no such signals: `lsync reload` and `lsync sync-now` do
 //! what SIGHUP and SIGUSR1 do, through the control pipe, and Ctrl+C,
-//! Ctrl+Break (which the logon task's supervisor sends to stop it), a
-//! closed console, sign-out and shutdown stop it as SIGTERM does. So does
-//! the named event `Local\lsync-stop-<pid>`, which any process of the same
-//! user can set without sharing its console (`kill -TERM <pid>`'s twin; the
-//! logon task's supervisor stops it so).
+//! Ctrl+Break (which the logon task's supervisor sends to stop it) and a
+//! closed console stop it as SIGTERM does. So does the named event
+//! `Local\lsync-stop-<pid>`, which any process of the same user can set
+//! without sharing its console (`kill -TERM <pid>`'s twin; the logon task's
+//! supervisor stops it so), and sign-out and shutdown set it: Windows
+//! tells those to a hidden window ([`crate::winservice::on_session_end`]),
+//! not to the console, since lsync loads user32.
 
 use crate::config::Setup;
 use crate::sdnotify::{self, Notifier};
@@ -131,11 +133,15 @@ async fn signals(_svc: &Arc<Service>, _notify: &Option<Arc<Notifier>>) {
             std::future::pending::<()>().await;
         }
     };
+    if let Err(e) = crate::winservice::on_session_end(crate::winservice::serve_stop, crate::winservice::serve_done) {
+        warn!("sign-out and shutdown will end lsync without a clean stop: {e:#}");
+    }
     let why = tokio::select! {
-        _ = stop_event => "a stop request",
+        _ = stop_event => "a stop request (or sign-out or shutdown)",
         _ = tokio::signal::ctrl_c() => "Ctrl+C",
         _ = on!(ctrl_break()) => "Ctrl+Break",
         _ = on!(ctrl_close()) => "the console closed",
+        // Only without user32 loaded; kept for that case.
         _ = on!(ctrl_logoff()) => "sign-out",
         _ = on!(ctrl_shutdown()) => "shutdown",
     };
@@ -278,6 +284,8 @@ async fn run(
         let _ = s.await;
     }
     svc.shutdown().await;
+    #[cfg(windows)]
+    crate::winservice::SERVE_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
     activity.abort();
     if let Some(n) = notifications {
         n.abort();

@@ -1151,3 +1151,64 @@ fn serve_tells_a_notify_unit_ready_reloading_watchdog_and_stopping() {
     let stopping = manager.until("STOPPING=1");
     assert!(stopping.last().unwrap().starts_with("STOPPING=1"));
 }
+
+/// Windows: sign-out and shutdown stop the service cleanly. Windows sends
+/// them to top-level windows (lsync has loaded user32, so its console
+/// handler hears neither); the end waits until the service has stopped,
+/// which then exits 0 and says why.
+#[cfg(windows)]
+#[test]
+fn sign_out_stops_the_service_cleanly() {
+    use windows_sys::Win32::UI::WindowsAndMessaging as W;
+    let rt = runtime();
+    let mock = rt.block_on(Mock::start());
+    mock.put_text("Notes/a.md", &["note a"]);
+    let m = Machine::with_vault(&mock);
+    let mut svc = m.spawn(&["serve"], "serve.log");
+    wait_until("the vault running in the service", || {
+        m.served_state("notes").as_deref() == Some("running")
+    });
+    let class: Vec<u16> = "lsync-session-end".encode_utf16().chain([0]).collect();
+    let mut hwnd = std::ptr::null_mut();
+    wait_until("the service's session window", || {
+        let mut at = std::ptr::null_mut();
+        loop {
+            // SAFETY: a valid class name; `at` is the last window found.
+            at = unsafe { W::FindWindowExW(std::ptr::null_mut(), at, class.as_ptr(), std::ptr::null()) };
+            if at.is_null() {
+                return false;
+            }
+            let mut pid = 0;
+            // SAFETY: a window handle that was just found.
+            unsafe { W::GetWindowThreadProcessId(at, &mut pid) };
+            if pid == svc.child.id() {
+                hwnd = at;
+                return true;
+            }
+        }
+    });
+    let mut answer = 0;
+    // SAFETY: the service's window; at most 20 s.
+    let sent = unsafe {
+        W::SendMessageTimeoutW(
+            hwnd,
+            W::WM_ENDSESSION,
+            1,
+            W::ENDSESSION_LOGOFF as isize,
+            W::SMTO_BLOCK,
+            20_000,
+            &mut answer,
+        )
+    };
+    assert_ne!(sent, 0, "the service's window did not answer:\n{}", svc.log());
+    let end = Instant::now() + Duration::from_secs(10);
+    let code = loop {
+        if let Some(s) = svc.child.try_wait().unwrap() {
+            break s.code();
+        }
+        assert!(Instant::now() < end, "still running after sign-out:\n{}", svc.log());
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(code, Some(0), "{}", svc.log());
+    assert!(svc.log().contains("sign-out or shutdown"), "{}", svc.log());
+}
