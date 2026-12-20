@@ -477,9 +477,11 @@ pub struct Recycled {
 }
 
 /// What this user's Recycle Bin got from `original` at `since` or later,
-/// newest first.
+/// newest first. The shell records the long path, so a path given by
+/// short (8.3) names, or another spelling, is compared by place.
 pub fn recycled_since(original: &Path, since: std::time::SystemTime) -> io::Result<Vec<Recycled>> {
     let want = unverbatim(&std::path::absolute(original)?);
+    let want_place = place(&want);
     let bin = volume_root(&want)?
         .join("$Recycle.Bin")
         .join(current_user()?.to_string_sid());
@@ -501,7 +503,7 @@ pub fn recycled_since(original: &Path, since: std::time::SystemTime) -> io::Resu
         let Some((deleted, from)) = parse_recycle_record(&bytes) else {
             continue;
         };
-        if deleted < since || !from.eq_ignore_ascii_case(&want.to_string_lossy()) {
+        if deleted < since || place(Path::new(&from)) != want_place {
             continue;
         }
         let file = bin.join(format!("$R{suffix}"));
@@ -515,6 +517,17 @@ pub fn recycled_since(original: &Path, since: std::time::SystemTime) -> io::Resu
     }
     found.sort_by_key(|r| std::cmp::Reverse(r.deleted));
     Ok(found)
+}
+
+/// Where `p` is, comparably: its folder resolved (long names, one
+/// spelling) and its name, lower-cased. A path whose folder is gone is
+/// taken as it is.
+fn place(p: &Path) -> String {
+    let resolved = match (p.parent().map(std::fs::canonicalize), p.file_name()) {
+        (Some(Ok(dir)), Some(name)) => unverbatim(&dir).join(name),
+        _ => p.to_path_buf(),
+    };
+    resolved.to_string_lossy().to_lowercase()
 }
 
 /// A `$I` record: when it was deleted and the path it had. Version 1
@@ -545,6 +558,16 @@ fn parse_recycle_record(b: &[u8]) -> Option<(std::time::SystemTime, String)> {
     let unix_100ns = ft.checked_sub(116_444_736_000_000_000)?;
     let deleted = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(unix_100ns.checked_mul(100)?);
     Some((deleted, path))
+}
+
+/// `p` by its 8.3 short name, where the volume gave it one (tests).
+#[doc(hidden)]
+pub fn short_path(p: &Path) -> Option<PathBuf> {
+    let w = wide(p);
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: a valid path; the buffer's length is given.
+    let n = unsafe { FS::GetShortPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    (n > 0 && n < buf.len()).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])))
 }
 
 /// Where the open file `f` is now (`GetFinalPathNameByHandleW`).

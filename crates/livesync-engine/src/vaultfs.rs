@@ -1505,11 +1505,24 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let d = tempfile::tempdir_in(base).unwrap();
-        let root = d.path();
-        if Trash::for_vault(TrashMode::System, root).is_err() {
+        // A long name, so that a volume that makes 8.3 names gives it one.
+        let long = d.path().join("lsync-race-long-folder-name");
+        fs::create_dir(&long).unwrap();
+        if Trash::for_vault(TrashMode::System, &long).is_err() {
             eprintln!("skipped: no Recycle Bin for the test folder");
             return;
         }
+        race_the_recycle_bin(&long);
+        // The shell records the long path: a vault given by its short one
+        // (C:\Users\RUNNER~1\...) is found all the same.
+        match crate::platform::windows::short_path(&long) {
+            Some(short) if short != long => race_the_recycle_bin(&short),
+            _ => eprintln!("no 8.3 name on this volume; the short-path case is not run"),
+        }
+    }
+
+    #[cfg(windows)]
+    fn race_the_recycle_bin(root: &Path) {
         let name = format!("lsync-race-test-{:08x}.md", rand::random::<u32>());
         let target = root.join(&name);
         let s = atomic_write(&target, b"synced", 0, &Expect::Absent).unwrap().state;
@@ -1522,20 +1535,23 @@ mod tests {
             fs::rename(&tmp, p).unwrap();
             crate::platform::windows::recycle(p)
         };
-        let out = recycle_judged(root, &target, &s.hash, f, ours, &save_then_recycle).unwrap();
+        let out = recycle_judged(root, &target, &s.hash, f, ours, &save_then_recycle);
         let left = crate::platform::windows::recycled_since(&target, since).unwrap();
         for r in &left {
             let _ = fs::remove_file(&r.file);
             let _ = fs::remove_file(&r.record);
         }
         assert_eq!(
-            out,
+            out.unwrap(),
             RemoveOutcome::Diverged {
                 found: hash_bytes(b"newer edit")
-            }
+            },
+            "{}",
+            root.display()
         );
         assert_eq!(fs::read(&target).unwrap(), b"newer edit");
         assert!(left.is_empty(), "left in the Recycle Bin: {left:?}");
+        fs::remove_file(&target).unwrap();
     }
 
     #[test]
